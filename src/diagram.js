@@ -39,6 +39,7 @@ export class Diagram {
     this.onAddColumn = null;       // callback(tableKey)
     this.editing = null;           // active inline editor
     this.editable = true;          // false for parse-only formats (Prisma/ORM) — no edit-back
+    this.locked = false;           // Pass G: org server unreachable — edits freeze GDocs-style
     this.typeSuggestions = [];     // dialect type list for the type editor
     this.annotations = [];         // group boxes + sticky notes
     this.selectedAnno = null;      // currently selected annotation
@@ -52,6 +53,8 @@ export class Diagram {
     this._routeSig = '';
     this.anim = null;              // active camera / table-position tween
     this.onFrame = null;           // fired after every render (minimap)
+    this.onDragMove = null;        // fired on every drag frame (live collab sync, Pass C)
+    this.onPtr = null;             // E1: fired with the pointer's world coords over the canvas, null off it
     this.reducedMotion = typeof matchMedia === 'function'
       ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
@@ -268,7 +271,7 @@ export class Diagram {
     }
 
     // "+ add column" affordance under the pinned table (SQL only)
-    if (pinned && Number.isFinite(pinned.x) && this.editable) this._drawAddButton(pinned);
+    if (pinned && Number.isFinite(pinned.x) && this.editable && !this.locked) this._drawAddButton(pinned);
 
     // sticky notes on top of tables
     for (const a of this.annotations) if (a.type === 'note') this._drawNote(a, cull);
@@ -622,8 +625,13 @@ export class Diagram {
     el.select();
 
     const commit = () => {
-      if (!this.editing || this.editing.anno !== a) return;
-      a.text = el.value;
+      // guard on the input element, not the annotation object: a remote change
+      // (Pass C applyAll) may have replaced/re-pointed the annotation mid-edit
+      if (!this.editing || this.editing.input !== el) return;
+      // write to the live copy of this note (found by id), or to `a` if it
+      // is still the array entry — never to an orphan
+      const live = this.annotations.find(x => x.id === a.id) || a;
+      live.text = el.value;
       this.editing = null;
       el.remove();
       this.markDirty();
@@ -663,7 +671,7 @@ export class Diagram {
   }
 
   _addButtonAt(sx, sy) {
-    if (!this.editable || !this.pinned || !Number.isFinite(this.pinned.x)) return false;
+    if (!this.editable || this.locked || !this.pinned || !Number.isFinite(this.pinned.x)) return false;
     const w = this.screenToWorld(sx, sy);
     const r = this._addRect(this.pinned);
     return w.x >= r.x && w.x <= r.x + r.w && w.y >= r.y && w.y <= r.y + r.h;
@@ -857,7 +865,7 @@ export class Diagram {
   _bindInput() {
     const c = this.canvas;
 
-    c.addEventListener('mouseleave', () => { this._hoverKey = null; this.onHoverInfo?.(null); });
+    c.addEventListener('mouseleave', () => { this._hoverKey = null; this.onHoverInfo?.(null); this.onPtr?.(null); });
     c.addEventListener('mousedown', (e) => {
       this._hoverKey = null; this.onHoverInfo?.(null);
       if (e.button !== 0) return;   // ignore right/middle click (right-click = context menu)
@@ -869,6 +877,10 @@ export class Diagram {
     window.addEventListener('mousemove', (e) => {
       const r = c.getBoundingClientRect();
       const sx = e.clientX - r.left, sy = e.clientY - r.top;
+      // E1: canvas pointer presence — announce the pointer's world position
+      // while it is over the canvas (not the editor / an overlay / off-window),
+      // null otherwise. The drag branch below returns early, so emit first.
+      this.onPtr?.(e.target === c ? this.screenToWorld(sx, sy) : null);
       if (this._pointerMove(sx, sy)) return;   // active drag/pan handled it
       // idle hover (mouse only)
       const t = this.tableAt(sx, sy);
@@ -888,7 +900,8 @@ export class Diagram {
         this._hoverKey = over;
         this.onHoverInfo?.(over ? { table: t, column: conn ? t.columns[conn.colIndex] : null, sx, sy } : null);
       }
-      if (this._connectorAt(sx, sy)) c.style.cursor = 'crosshair';
+      if (this.locked) c.style.cursor = 'default';   // Pass G: no grab affordance while frozen
+      else if (this._connectorAt(sx, sy)) c.style.cursor = 'crosshair';
       else if (this._annoChromeAt(sx, sy) || this._addButtonAt(sx, sy)) c.style.cursor = 'pointer';
       else if (t) c.style.cursor = 'grab';
       else if (this._noteAt(sx, sy) || this._groupAt(sx, sy)) c.style.cursor = 'grab';
@@ -996,9 +1009,14 @@ export class Diagram {
   // Shift+drag on empty draws a marquee box.
   _pointerDown(sx, sy, additive = false, allowConnect = true) {
     this._finishAnim();
+    // Pass G: while locked (org server unreachable) only view gestures run —
+    // pan, pinch-zoom, marquee/selection; editing chrome, drags and links stay
+    // shut until the connection is back.
+    const locked = this.locked;
     // 1) chrome of the selected annotation (colour dots / delete / resize)
     const chrome = this._annoChromeAt(sx, sy);
     if (chrome) {
+      if (locked) return;
       const a = this.selectedAnno;
       if (chrome.kind === 'color') { a.color = chrome.value; this.markDirty(); this.onLayoutChange?.(); }
       else if (chrome.kind === 'delete') { this.deleteSelectedAnnotation(); }
@@ -1009,7 +1027,7 @@ export class Diagram {
       return;
     }
     // 1b) a column connector dot -> start drawing a manual link
-    if (allowConnect) {
+    if (allowConnect && !locked) {
       const conn = this._connectorAt(sx, sy);
       if (conn) {
         this.linking = { fromKey: conn.tableKey, fromCol: conn.col, side: conn.side, wx: conn.wx, wy: conn.wy, cx: conn.wx, cy: conn.wy };
@@ -1018,10 +1036,10 @@ export class Diagram {
       }
     }
     // 2) "+ add column" button under the pinned table
-    if (this._addButtonAt(sx, sy)) { this.onAddColumn?.(this.pinned.key); return; }
+    if (this._addButtonAt(sx, sy)) { if (!locked) this.onAddColumn?.(this.pinned.key); return; }
     // 3) a sticky note (notes sit on top, grabbable anywhere)
     const note = this._noteAt(sx, sy);
-    if (note) { this._grabAnno(note, sx, sy); return; }
+    if (note) { if (!locked) this._grabAnno(note, sx, sy); return; }
     // 4) a table (before groups, so tables inside a group stay grabbable)
     const t = this.tableAt(sx, sy);
     if (t) {
@@ -1029,6 +1047,13 @@ export class Diagram {
       if (additive) {                                   // Shift+click toggles selection
         if (this.selected.has(t)) this.selected.delete(t);
         else this.selected.add(t);
+        this.pinned = null; this.pinnedKeys = null;
+        this.markDirty();
+        this.onSelectionChange?.();
+        return;
+      }
+      if (locked) {                                     // Pass G: select, don't drag
+        this.selected = new Set([t]);
         this.pinned = null; this.pinnedKeys = null;
         this.markDirty();
         this.onSelectionChange?.();
@@ -1053,7 +1078,7 @@ export class Diagram {
     }
     // 5) a group box (grabbable anywhere that isn't a table)
     const group = this._groupAt(sx, sy);
-    if (group) { this._grabAnno(group, sx, sy); return; }
+    if (group) { if (!locked) this._grabAnno(group, sx, sy); return; }
     // 6) empty space -> Shift+drag marquee-selects; otherwise pan
     if (this.selectedAnno) { this.selectedAnno = null; this.markDirty(); }
     const w = this.screenToWorld(sx, sy);
@@ -1091,6 +1116,7 @@ export class Diagram {
       for (const it of this.dragGroup.items) { it.t.x = it.sx0 + dx; it.t.y = it.sy0 + dy; }
       this.dragGroup.moved = true;
       this.markDirty();
+      this.onDragMove?.();       // Pass C: peers see the group glide (throttled in collab)
       return true;
     }
     if (this.marquee) {
@@ -1122,6 +1148,7 @@ export class Diagram {
       this.drag.t.y = w.y - this.drag.dy;
       this.drag.moved = true;
       this.markDirty();
+      this.onDragMove?.();       // Pass C: peers see the table glide (throttled in collab)
       return true;
     }
     if (this.pan) {
@@ -1278,6 +1305,14 @@ export class Diagram {
     this.onLayoutChange?.();
   }
 
+  // one-shot jump to an absolute camera (avatar-chip peer jump, Pass B) —
+  // glides via the same tween machinery as zoom/arrange, so the view moves
+  // smoothly instead of snapping
+  jumpToCam(cam) {
+    if (!cam || !Number.isFinite(cam.x) || !Number.isFinite(cam.y) || !(cam.scale > 0)) return;
+    this._animate({ cam: { x: cam.x, y: cam.y, scale: cam.scale }, dur: 280, ease: easeInOut });
+  }
+
   setEdgeStyle(style) {
     this.edgeStyle = style === 'curved' ? 'curved' : 'angled';
     this._routes.clear(); this._routeSig = '';
@@ -1421,7 +1456,8 @@ export class Diagram {
     const t = this.tableAt(sx, sy);
     if (!t) {
       const anno = this._annoAt(sx, sy);
-      if (anno) { this.selectedAnno = anno; this._beginEditAnnotation(anno); this.markDirty(); return; }
+      // Pass G: no annotation editing while locked (empty-space dblclick still zooms)
+      if (anno) { if (this.locked) return; this.selectedAnno = anno; this._beginEditAnnotation(anno); this.markDirty(); return; }
     }
     const target = this._editTargetAt(sx, sy);
     if (target) { this._beginEdit(target); return; }
@@ -1431,7 +1467,7 @@ export class Diagram {
   // What's under the cursor for editing: the table name (header), a column
   // name (left of a row) or a column type (right of a row).
   _editTargetAt(sx, sy) {
-    if (!this.editable) return null;   // parse-only formats: no edit-back
+    if (!this.editable || this.locked) return null;   // parse-only formats: no edit-back; Pass G: locked
     const t = this.tableAt(sx, sy);
     if (!t) return null;
     const w = this.screenToWorld(sx, sy);

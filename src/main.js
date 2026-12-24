@@ -1,7 +1,7 @@
 import '@fontsource-variable/inter/wght.css';
 import '@fontsource-variable/jetbrains-mono/wght.css';
 import './style.css';
-import { parseSchema, FORMATS, resolveFormat, formatReady, loadFormat, loadAllFormats } from './parse.js';
+import { parseSchema, FORMATS, resolveFormat, formatReady, loadFormat } from './parse.js';
 import { computeLayout, warmLayout } from './layout-client.js';
 import { Diagram } from './diagram.js';
 import { applyEdit, addColumn, deleteColumn, toggleConstraint, addTable, deleteTable } from './edit.js';
@@ -9,6 +9,7 @@ import { createMinimap } from './minimap.js';
 import { createHistory } from './history.js';
 import { createPalette } from './palette.js';
 import { createStore, hashText } from './store.js';
+import { hydrateRemote, remoteActive, apiBase, docCode, ensureDocCode, rememberDocCode, deleteRemoteDoc, isDocDeleted, reviveDoc, flushRemoteSave, fetchDocContent, retryDeletes, ensureUserName, userName, registerRemoteSave, queueRemoteSave, pushVersion, refreshIndex } from './remote-store.js';
 import { TABLE_COLORS, TABLE_COLOR_ORDER, THEMES, THEME_LIST } from './renderer.js';
 import { DIALECTS, DEFAULT_DIALECT } from './dialects.js';
 import { highlightSQL } from './highlight.js';
@@ -26,9 +27,13 @@ const zoomLabel = $('zoom-reset');
 const hlEl = $('hl');
 
 const diagram = new Diagram(canvas);
-diagram.onZoom = (s) => { zoomLabel.textContent = Math.round(s * 100) + '%'; };
+diagram.onZoom = (s) => { zoomLabel.textContent = Math.round(s * 100) + '%'; if (live) { live.broadcastCam(); live.redrawCursors(); } };
+// E1: the diagram converts the pointer's screen position to world coords —
+// live.js throttles + announces it (peers see a cursor glued to that spot)
+diagram.onPtr = (w) => { if (live) live.broadcastPtr(w); };
 window.__dbdiga = diagram;   // debug handle
 let visualEditor = null;     // loaded on first use of Visual mode; refreshed on every model change
+let live = null;             // phase 2: live-sync handle (src/live.js); null when no org server
 warmLayout();                // boot the layout worker now so the first arrange doesn't wait for it
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -121,8 +126,26 @@ function placeNewTables(model) {
   return true;
 }
 
-// ---- undo / redo: whole-diagram snapshots ----
-const history = createHistory();
+// ---- undo / redo: whole-diagram snapshots, one stack PER DIAGRAM ----
+// The active stack follows the open diagram (looked up by store.currentId at
+// call time), so switching diagrams swaps stacks instead of wiping one: Ctrl+Z
+// after switching back still undoes the edits you made on the diagram you left.
+// `history` stays a drop-in object, so every call site is unchanged.
+const histories = new Map();                  // diagram id → createHistory() instance
+const curHistory = () => {
+  let h = histories.get(store.currentId);
+  if (!h) { h = createHistory(); histories.set(store.currentId, h); }
+  return h;
+};
+const history = {
+  commit: (state, key, kind, now) => curHistory().commit(state, key, kind, now),
+  undo: () => curHistory().undo(),
+  redo: () => curHistory().redo(),
+  get canUndo() { return curHistory().canUndo; },
+  get canRedo() { return curHistory().canRedo; },
+  get size() { return curHistory().size; },
+  clear: () => curHistory().clear(),
+};
 let restoring = false;       // applying a snapshot — don't record it as a new step
 let layoutPending = false;   // an async auto-layout is in flight — state is mid-change
 let historyHold = 0;         // >0 while a multi-step change is being applied (commit once, at the end)
@@ -190,7 +213,10 @@ function redo() {
   if (snap) applySnapshot(snap);
 }
 
-diagram.onLayoutChange = () => { saveLayoutDebounced(); historyCommit('layout'); };
+diagram.onLayoutChange = () => { saveLayoutDebounced(); historyCommit('layout'); if (live) { live.broadcastCam(); live.redrawCursors(); live.syncCanvas(); } };
+// Pass C: while a table is being dragged, push its gliding position too —
+// peers see the table move live, not just where it landed (throttled in collab)
+diagram.onDragMove = () => { if (live) live.syncCanvasLive(); };
 
 // ---- toast: brief confirmation, optionally with one action (e.g. Undo) ----
 const toastEl = document.createElement('div');
@@ -228,6 +254,34 @@ function setBusy(text) {
   busyTimer = setTimeout(() => { busyEl.textContent = text; busyEl.hidden = false; }, 180);
 }
 
+// ---- Pass G: GDocs-style disconnected mode ----
+// The y-websocket provider's 'status' events drive this: the org server going
+// away mid-session freezes editing (chip up, editor readonly, canvas locked,
+// presence tray + cursors hidden via body.offline); coming back unlocks and
+// flushes whatever queued during the outage. A standalone boot (no server ever
+// answered) never starts a provider, so it stays editable with no chip — as
+// before; embeds never start live at all.
+const reconnectEl = document.createElement('div');
+reconnectEl.className = 'busy-chip reconnect-chip';
+reconnectEl.setAttribute('role', 'status');
+reconnectEl.textContent = 'Reconnecting…';
+reconnectEl.hidden = true;
+canvas.parentElement.appendChild(reconnectEl);
+
+function setOnline(online) {
+  document.body.classList.toggle('offline', !online);
+  reconnectEl.hidden = online;
+  sqlEl.readOnly = !online;
+  diagram.locked = !online;
+  if (!online) diagram._cancelEdit();   // a half-open inline editor doesn't survive the freeze
+  else {
+    // G3: settle whatever queued during the outage — y-websocket resyncs the
+    // doc on its own; the write-behind and any failed deletes get a push here.
+    flushRemoteSave();
+    retryDeletes();
+  }
+}
+
 // theme: restore preference
 const savedTheme = localStorage.getItem('dbdiga-theme') || 'dark';
 diagram.setTheme(THEMES[savedTheme] ? savedTheme : 'dark');
@@ -245,7 +299,7 @@ const hiddenChip = document.createElement('button');
 hiddenChip.className = 'hidden-chip';
 hiddenChip.hidden = true;
 hiddenChip.title = 'Show all hidden tables';
-hiddenChip.addEventListener('click', () => diagram.showAllHidden());
+hiddenChip.addEventListener('click', () => { if (!diagram.locked) diagram.showAllHidden(); });   // Pass G
 canvas.parentElement.appendChild(hiddenChip);
 function syncHiddenChip() {
   const n = diagram.hiddenCount();
@@ -256,6 +310,7 @@ diagram.onHiddenChange = () => { syncHiddenChip(); saveLayoutDebounced(); histor
 
 canvas.addEventListener('contextmenu', (e) => {
   e.preventDefault();
+  if (diagram.locked) { hideCtx(); return; }   // Pass G: the menu is all edits — stay shut while frozen
   const r = canvas.getBoundingClientRect();
   const sx = e.clientX - r.left, sy = e.clientY - r.top;
   const t = diagram.tableAt(sx, sy);
@@ -320,6 +375,7 @@ const tpHideAll = tablesPanel.querySelector('.tp-bulk[data-act="hide"]');
 const tpShowAll = tablesPanel.querySelector('.tp-bulk[data-act="show"]');
 const EYE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYEOFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 3 18 18"/><path d="M10.6 5.1A10.9 10.9 0 0 1 12 5c7 0 11 7 11 7a18.5 18.5 0 0 1-2.2 3"/><path d="M6.6 6.6A18.5 18.5 0 0 0 1 12s4 7 11 7a10.9 10.9 0 0 0 4-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+const TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6"/></svg>';
 
 function fuzzy(q, s) {
   if (!q) return true;
@@ -356,7 +412,7 @@ function renderTables() {
     name.addEventListener('click', () => diagram.centerOn(t.key));
     const eye = document.createElement('button');
     eye.className = 'tp-hide'; eye.innerHTML = hidden ? EYEOFF : EYE; eye.title = hidden ? 'Show' : 'Hide';
-    eye.addEventListener('click', () => diagram.setTableHidden(t.key, !hidden));
+    eye.addEventListener('click', () => { if (!diagram.locked) diagram.setTableHidden(t.key, !hidden); });   // Pass G
     row.append(cb, name, eye);
     tpList.appendChild(row);
   }
@@ -375,8 +431,8 @@ function toggleTablesPanel(show) {
 $('btn-tables').addEventListener('click', () => toggleTablesPanel());
 tablesPanel.querySelector('.tp-close').addEventListener('click', () => toggleTablesPanel(false));
 tpSearch.addEventListener('input', renderTables);
-tpHideAll.addEventListener('click', () => diagram.setTablesHidden(filteredTables().map((t) => t.key), true));
-tpShowAll.addEventListener('click', () => diagram.setTablesHidden(filteredTables().map((t) => t.key), false));
+tpHideAll.addEventListener('click', () => { if (!diagram.locked) diagram.setTablesHidden(filteredTables().map((t) => t.key), true); });
+tpShowAll.addEventListener('click', () => { if (!diagram.locked) diagram.setTablesHidden(filteredTables().map((t) => t.key), false); });
 const _prevHiddenChange = diagram.onHiddenChange;
 diagram.onHiddenChange = () => { if (_prevHiddenChange) _prevHiddenChange(); renderTables(); };
 diagram.onSelectionChange = renderTables;
@@ -431,7 +487,27 @@ function rebuild(opts = {}) {
   try { settled = rebuildNow(opts); }
   finally { historyHold--; }
   // one history step for the whole change (an async arrange records its own)
-  if (settled) { saveLayoutDebounced(); historyCommit(opts.typing ? 'type' : 'edit'); }
+  if (settled) {
+    saveLayoutDebounced(); historyCommit(opts.typing ? 'type' : 'edit');
+    // Pass C: fold the shared canvas state in after every rebuild — remote
+    // positions/colours/hidden/annotations/links apply over the fresh model,
+    // and anything the doc lacks (a table this client just placed) is seeded.
+    // Idempotent, so the first-bind 'synced' path and this one cover either
+    // order (live connect vs. boot rebuild).
+    // Pass F1: while restoring a snapshot (undo/redo, version restore) the
+    // snapshot IS the new truth — pushing it into the doc replaces the stale
+    // state instead of mirroring it back over the restored canvas, so the
+    // undo sticks for peers too. Normal rebuilds fold the doc in as before.
+    if (live) {
+      if (restoring) live.syncCanvas();
+      else if (live.isSynced()) { live.applyCanvas(); live.seedCanvas(); }
+      // Gap 1: not synced yet — seeding now would write to a doc whose socket
+      // isn't open, and y-websocket drops those writes (no queue) while the
+      // per-key dedupe never re-sends them. The first 'synced' hook folds the
+      // same two calls once the socket IS open, and the server pulls anything
+      // still missing on connect — so the seed always lands, connected or not.
+    }
+  }
 }
 
 // Returns true when the new state is final, false if a parse error or a
@@ -747,8 +823,8 @@ $('btn-infer').addEventListener('click', () => {
 });
 
 // ---- annotation tools (note / group) ----
-$('tool-note').addEventListener('click', () => diagram.addAnnotation('note'));
-$('tool-group').addEventListener('click', () => diagram.addAnnotation('group'));
+$('tool-note').addEventListener('click', () => { if (!diagram.locked) diagram.addAnnotation('note'); });   // Pass G
+$('tool-group').addEventListener('click', () => { if (!diagram.locked) diagram.addAnnotation('group'); });   // Pass G
 
 // ---- input-format dropdown ----
 const formatBtn = $('btn-format');
@@ -812,6 +888,9 @@ dialectMenu.addEventListener('click', (e) => {
   dialect = item.dataset.dialect;
   localStorage.setItem('dbdiga-dialect', dialect);
   syncDialect();
+  // Pass F7: a dialect change carries no content delta — without queueing here
+  // the write-behind never sees it and the server keeps the old dialect.
+  if (remoteActive()) queueRemoteSave();
   dialectMenu.hidden = true;
 });
 document.addEventListener('click', () => { dialectMenu.hidden = true; });
@@ -1008,8 +1087,11 @@ function downloadBlob(filename, blob) {
 async function exportImage(kind) {
   if (!diagram.model.tables.length && !diagram.annotations.length) { toast('Nothing to export yet'); return; }
   if (kind === 'svg') {
-    const { exportSVG } = await import('./svg-export.js');
-    const svg = exportSVG(diagram.model, diagram.themeName, diagram.annotations, diagram.hidden, { edgeStyle: diagram.edgeStyle });
+    // lazy chunk: a cold-cache profile mid-freeze can't fetch it — toast rather
+    // than fail silently (same hardening as exportCode)
+    const mod = await import('./svg-export.js').catch(() => null);
+    if (!mod) { toast('Could not load the exporter — connect once while online.', { tone: 'err' }); return; }
+    const svg = mod.exportSVG(diagram.model, diagram.themeName, diagram.annotations, diagram.hidden, { edgeStyle: diagram.edgeStyle });
     if (svg) downloadText('schema.svg', svg, 'image/svg+xml');
     return;
   }
@@ -1035,14 +1117,22 @@ async function exportImage(kind) {
 }
 
 async function exportCode(kind) {
+  // Lazy format chunk: a first-visit profile fetches it from the org server on
+  // the first export. During an outage the import rejects and the SW can't
+  // serve it either (cache-first) — surface that instead of failing silently.
+  const fail = () => toast('Could not load the exporter — connect once while online.', { tone: 'err' });
   if (kind.startsWith('sql-')) {
     // the schema rewritten as CREATE TABLE for another database, types translated
-    const { toSQL, SQL_DIALECTS } = await import('./formats/sql-out.js');
+    const mod = await import('./formats/sql-out.js').catch(() => null);
+    if (!mod) return fail();
+    const { toSQL, SQL_DIALECTS } = mod;
     const d = kind.slice(4);
     showCodeModal(`Export — SQL for ${SQL_DIALECTS[d]}`, toSQL(diagram.model, d), `schema.${d}.sql`, 'sql-' + d);
     return;
   }
-  const { serialize, SERIALIZERS } = await import('./formats/serialize.js');
+  const mod = await import('./formats/serialize.js').catch(() => null);
+  if (!mod) return fail();
+  const { serialize, SERIALIZERS } = mod;
   const fmt = SERIALIZERS[kind];
   if (!fmt) return;
   showCodeModal(`Export — ${fmt.label}`, serialize(diagram.model, kind), `schema.${fmt.ext}`, fmt.label.toLowerCase());
@@ -1093,13 +1183,28 @@ function flashButton(btn, text) {
 }
 async function shareLink() {
   const btn = $('btn-share');
+  // Short URL (/d/<code>) when the org server is reachable — the PUT assigns a
+  // code on first contact, so this also makes sure the server knows the
+  // diagram. The encoded #s= payload stays as the standalone fallback (no
+  // server / Cloudflare deploy / server unreachable).
+  const code = remoteActive() ? await ensureDocCode(store.currentId) : null;
+  if (code) {
+    const url = location.origin + '/d/' + code;
+    window.history.replaceState(null, '', '/d/' + code);   // address bar follows the link (module `history` is the undo stack)
+    try { await navigator.clipboard.writeText(url); flashButton(btn, 'Link copied ✓'); }
+    catch { flashButton(btn, 'Link in URL ↑'); }           // clipboard blocked → it's in the URL
+    return;
+  }
   const project = { app: 'dbdiga', version: 1, sql: sqlEl.value, dialect, ...collectLayout() };
   let payload;
   try { payload = await encodeShare(project); }
   catch (err) { console.error(err); flashButton(btn, 'Failed'); return; }
   const hash = '#s=' + payload;
-  history.replaceState(null, '', hash);                 // put it in the address bar too
-  const url = location.origin + location.pathname + hash;
+  // sitting on a /d/<code> path but falling back to #s=: drop the path so the
+  // URL's diagram and the payload agree on reload
+  const path = (location.pathname.startsWith('/d/') ? '/' : location.pathname) + hash;
+  window.history.replaceState(null, '', path);          // put it in the address bar too
+  const url = location.origin + path;
   try { await navigator.clipboard.writeText(url); flashButton(btn, 'Link copied ✓'); }
   catch { flashButton(btn, 'Link in URL ↑'); }          // clipboard blocked → it's in the URL
 }
@@ -1119,19 +1224,6 @@ $('btn-embed').addEventListener('click', async () => {
 });
 
 // ---- Open: a saved project (.json) or any schema file (.sql, .prisma, .dbml, …) ----
-function loadProject(data) {
-  sqlEl.value = data.sql;
-  localStorage.setItem('dbdiga-sql', data.sql);
-  if (data.dialect && DIALECTS[data.dialect]) { dialect = data.dialect; localStorage.setItem('dbdiga-dialect', dialect); syncDialect(); }
-  if (data.format && FORMATS[data.format] && data.format !== formatChoice) {
-    formatChoice = data.format;
-    localStorage.setItem('dbdiga-format', formatChoice);
-    syncFormat();
-  }
-  rebuild({ restore: restoreOf(data) });
-  saveLayout();
-}
-
 // Replace the current schema with raw schema text; the format is auto-detected.
 function loadSchemaText(text) {
   if (formatChoice !== 'auto') {
@@ -1152,24 +1244,56 @@ function loadSchemaText(text) {
 }
 
 // A dropped / opened file: a project if it parses as one, otherwise schema text.
+// Like the share-link boot path, the file opens as its OWN diagram — the open
+// one is parked and the entry is reused on a repeat visit (keyed by content
+// hash). With an org server everyone hydrates the same "current" diagram, so
+// replacing it on file-open would make two people flip-flop each other's work.
 async function loadFileText(text, name) {
   let project = null;
   if (/^\s*\{/.test(text)) {
     try { const data = JSON.parse(text); if (data && typeof data.sql === 'string') project = data; } catch { /* not JSON: treat as schema text */ }
   }
-  if (project) {
-    loadProject(project);
-    toast(`Opened ${name}`, { action: { label: 'Undo', run: undo } });
-    return;
+  if (!project) {
+    try { await loadFormat(resolveFormat(text, 'auto')); }
+    catch { toast('Could not load the parser for this file — check your connection', { tone: 'err' }); return; }
+    if (!parseSchema(text, 'auto').tables.length) {
+      toast(`No tables found in ${name}`, { tone: 'err' });
+      return;
+    }
   }
-  try { await loadFormat(resolveFormat(text, 'auto')); }
-  catch { toast('Could not load the parser for this file — check your connection', { tone: 'err' }); return; }
-  if (!parseSchema(text, 'auto').tables.length) {
-    toast(`No tables found in ${name}`, { tone: 'err' });
-    return;
+  const content = project
+    ? { sql: project.sql, format: project.format || 'auto', dialect: project.dialect || null, layout: restoreOf(project) }
+    : { sql: text, format: 'auto', dialect: null, layout: null };
+  const hash = hashText(content.sql);
+  const known = store.findByHash(hash);                 // re-opening the same file reuses its entry
+  const id = known ? known.id : store.create(name, content, { hash });
+  if (!id) { toast('This browser’s storage is full — delete a diagram or some versions first', { tone: 'err' }); return; }
+  flushTyping();
+  store.open(id, currentContent());                    // park the open diagram under its own id
+  applyContent(content);                               // the file's own content wins over any parked copy
+  markVersions();
+  syncDocUI();
+  if (live) live.retarget(id);                         // phase 2: follow the newly open diagram
+  // Surface a shareable link for it, same preference as the Share button: a
+  // short /d/<code> URL when the org server is reachable (it assigns one on
+  // first contact), else the #s= payload that works standalone. Either way the
+  // boot path opens it and reuses this very entry on a repeat visit.
+  const code = remoteActive() ? await ensureDocCode(id) : null;
+  let payload = null;
+  if (!code) {
+    try { payload = await encodeShare({ app: 'dbdiga', version: 1, sql: sqlEl.value, dialect, ...collectLayout() }); } catch { /* best-effort */ }
   }
-  const n = loadSchemaText(text);
-  toast(`Loaded ${name} · ${n} table${n !== 1 ? 's' : ''}`, { action: { label: 'Undo', run: undo } });
+  let shareUrl = null;
+  if (code || payload) {
+    const path = code ? '/d/' + code
+      : (location.pathname.startsWith('/d/') ? '/' : location.pathname) + '#s=' + payload;
+    shareUrl = location.origin + path;
+    window.history.replaceState(null, '', path);   // address bar too (module `history` is the undo stack)
+    navigator.clipboard.writeText(shareUrl).catch(() => { /* blocked: the link is in the URL */ });
+  }
+  const n = lastModel ? lastModel.tables.length : 0;
+  toast(project ? `Opened ${name}` : `Loaded ${name} · ${n} table${n !== 1 ? 's' : ''}`,
+    shareUrl ? { action: { label: 'Copy link', run: () => navigator.clipboard.writeText(shareUrl).catch(() => toast(shareUrl)) } } : null);
 }
 function readFile(file) {
   if (!file) return;
@@ -1241,8 +1365,10 @@ window.addEventListener('mouseup', () => {
 
 window.addEventListener('resize', () => diagram.resize());
 
-// ---- My diagrams: several named diagrams + version history, all in this browser ----
-const store = createStore();
+// ---- My diagrams: several named diagrams + version history, in this browser —
+// and, when an org server is reachable (see remote-store.js), shared with it.
+// `let` because boot may re-create the store after hydrating from the server.
+let store = createStore();
 const docBtn = $('doc-btn'), docName = $('doc-name'), docMenu = $('doc-menu'), docRename = $('doc-rename');
 const currentContent = () => ({ sql: sqlEl.value, format: formatChoice, dialect, layout: collectLayout() });
 
@@ -1261,6 +1387,7 @@ function afterSave() {
   if (isEmbed || layoutPending) return;
   const sql = sqlEl.value, hash = hashText(sql);
   store.touch({ tables: lastModel ? lastModel.tables.length : 0, hash });
+  if (remoteActive()) queueRemoteSave();   // write behind to the org server (debounced there)
   if (!sql.trim() || hash === versionMark.hash) return;
   if (!versionMark.any || Date.now() - versionMark.at > 5 * 60 * 1000) {
     store.addVersion(versionOf({ auto: true }));
@@ -1271,6 +1398,8 @@ function afterSave() {
 function syncDocUI() {
   docName.textContent = store.current.name;
   document.title = store.current.name === 'Untitled diagram' ? BASE_TITLE : `${store.current.name} · SQL to ER Diagram`;
+  // the diagrams live in this browser — or, with an org server, with the team
+  docBtn.title = remoteActive() ? 'Your diagrams (shared with your team)' : 'Your diagrams (saved in this browser)';
 }
 const BASE_TITLE = document.title;
 
@@ -1283,19 +1412,51 @@ function applyContent(c) {
   localStorage.setItem('dbdiga-format', formatChoice);
   syncFormat();
   sqlEl.value = (c && c.sql) || '';
-  history.clear();                       // undo history belongs to one diagram
+  // no history.clear() here — A5: the stack belongs to the diagram, not the
+  // content load; the wrapper resolves to the open diagram's own stack
   rebuild({ restore: restoreOf((c && c.layout) || {}) });
   saveLayout();
   syncUndoButtons();
 }
+let switchSeq = 0;              // Pass F3: newest switch wins when fetches race
 function switchDoc(id) {
   if (id === store.currentId) return;
   flushTyping();
+  // Pass F6: flush this tab's write-behind for the OUTGOING diagram before it
+  // gets parked — the debounced PUT would otherwise fire against the NEW id and
+  // the last ≤2 s of edits would live only in localStorage.
+  if (remoteActive()) flushRemoteSave();
+  // Pass F8: reopening an id this tab deleted lifts the delete marker, so the
+  // write-behind (and the live connection's PUT upsert) revive the server row.
+  if (remoteActive()) reviveDoc(id);
+  // Pass F3: a server-only diagram (a peer created it) has no local content —
+  // fetch it first so the tab opens the real diagram instead of an empty one
+  // whose write-behind PUT would wipe the server's row.
+  const seq = ++switchSeq;
+  if (remoteActive() && !localStorage.getItem('dbdiga-doc-' + id)) {
+    fetchDocContent(id).then((c) => {
+      if (seq !== switchSeq) return;             // a newer switch superseded this one
+      if (c) { try { localStorage.setItem('dbdiga-doc-' + id, JSON.stringify(c)); } catch { /* quota: open empty */ } }
+      openParked(id);
+    });
+    return;
+  }
+  openParked(id);
+}
+function openParked(id) {
   const content = store.open(id, currentContent());
   if (content === undefined) return;
   applyContent(content);
   markVersions();
   syncDocUI();
+  if (live) live.retarget(id);   // phase 2: the shared doc follows the open diagram
+  // keep the address bar sane: the short link of the now-open diagram, or a
+  // plain / when it has no code yet (a reload then re-boots this same diagram
+  // instead of silently re-opening the one the stale /d/<code> points at)
+  if (remoteActive()) {
+    const code = docCode(id);
+    window.history.replaceState(null, '', code ? '/d/' + code : '/');
+  }
 }
 function newDoc(name = 'Untitled diagram', content = { sql: '' }) {
   const id = store.create(name, content);
@@ -1303,26 +1464,73 @@ function newDoc(name = 'Untitled diagram', content = { sql: '' }) {
   switchDoc(id);
   return true;
 }
-function deleteDoc(id) {
+// Styled yes/no modal reusing the app's .modal / .dlg-* styles (the native
+// window.confirm can't be styled, blocks the thread, and looks foreign here).
+// Resolves true on confirm / Enter, false on cancel / Escape / backdrop.
+function confirmModal(title, text, confirmLabel) {
+  return new Promise((resolve) => {
+    const root = document.createElement('div');
+    root.className = 'modal';
+    root.innerHTML =
+      '<div class="modal-card dlg-card" role="dialog" aria-modal="true">' +
+      '<div class="modal-head"><span class="modal-title"></span></div>' +
+      '<div class="dlg-body"><p class="dlg-lead"></p>' +
+      '<div class="dlg-actions"><button class="btn ghost" data-no>Cancel</button>' +
+      '<button class="btn danger" data-yes></button></div></div></div>';
+    root.querySelector('.modal-title').textContent = title;   // textContent: names are user data
+    root.querySelector('.dlg-lead').textContent = text;
+    const yes = root.querySelector('[data-yes]');
+    yes.textContent = confirmLabel || 'Delete';
+    const done = (v) => {
+      root.remove();
+      document.removeEventListener('keydown', onKey, true);
+      resolve(v);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); done(false); }
+      else if (e.key === 'Enter') { e.stopPropagation(); done(true); }
+    };
+    yes.addEventListener('click', () => done(true));
+    root.querySelector('[data-no]').addEventListener('click', () => done(false));
+    root.addEventListener('click', (e) => { if (e.target === root) done(false); });
+    document.addEventListener('keydown', onKey, true);        // capture: outranks the app's shortcuts
+    yes.focus();
+    document.body.appendChild(root);
+  });
+}
+
+async function deleteDoc(id) {
   const d = store.get(id);
-  if (!d || !window.confirm(`Delete “${d.name}” and its version history? This can’t be undone.`)) return;
+  if (!d) return;
+  const ok = await confirmModal('Delete diagram', `Delete “${d.name}” and its version history? This can’t be undone.`);
+  if (!ok) return;
+  // server first: the id is marked deleted so neither this tab's write-behind
+  // nor the Yjs flush-on-leave can re-upsert the row behind the DELETE
+  if (remoteActive()) deleteRemoteDoc(id);
   if (id === store.currentId) {
     const other = store.list().find((x) => x.id !== id);
     if (other) switchDoc(other.id);
     else if (!newDoc()) return;
   }
   store.remove(id);
+  histories.delete(id);                     // A5: the undo stack goes with the diagram
   toast(`Deleted “${d.name}”`);
 }
 function startRename() {
-  docMenu.hidden = true;
+  hideDocMenu();
   docRename.value = store.current.name;
   docRename.hidden = false; docBtn.hidden = true;
   docRename.focus(); docRename.select();
 }
 function endRename(commit) {
   if (docRename.hidden) return;
-  if (commit && docRename.value.trim()) { store.rename(store.currentId, docRename.value); syncDocUI(); }
+  if (commit && docRename.value.trim()) {
+    store.rename(store.currentId, docRename.value); syncDocUI();
+    // Fix 1: a rename must reach the server now — the write-behind PUT carries
+    // the current name, so peers see it on their next menu refresh instead of
+    // whenever this tab's next content save happens to flush.
+    if (remoteActive()) queueRemoteSave();
+  }
   docRename.hidden = true; docBtn.hidden = false;
 }
 docRename.addEventListener('keydown', (e) => {
@@ -1332,11 +1540,38 @@ docRename.addEventListener('keydown', (e) => {
 });
 docRename.addEventListener('blur', () => endRename(true));
 
+// Fix 1: refresh-on-open — the doc menu / picker / show-all panel re-fetch the
+// index when they open, so peer deletes, renames and creates show up without a
+// reload. The store keeps this tab's open diagram selected (it owns it until it
+// leaves — a peer's delete resurrects on this tab's next save, documented).
+async function refreshDocs() {
+  const docs = await refreshIndex();
+  if (docs) store.refresh(docs);
+  return docs;
+}
+
+// Gap 2: the dropdown's rows carry presence avatar cells like the picker's
+// (D2): while the menu is open, /api/presence is polled (~5 s) and each row
+// shows the people inside its diagram (≤4 initials + "+N"); rows with nobody
+// stay empty. Every hide path runs hideDocMenu() so the cells unregister and
+// the poll stops — the show-all panel opened from the menu then owns its own.
+const docMenuUnregs = [];
+function hideDocMenu() {
+  if (docMenu.hidden) return;
+  docMenu.hidden = true;
+  for (const unreg of docMenuUnregs) unreg();
+  docMenuUnregs.length = 0;
+  stopPresencePolling();
+}
+
 function renderDocMenu() {
   docMenu.innerHTML = '';
+  for (const unreg of docMenuUnregs) unreg();   // a re-render replaces the rows
+  docMenuUnregs.length = 0;
   const label = document.createElement('div');
   label.className = 'menu-label';
-  label.textContent = 'My diagrams · saved in this browser';
+  // Fix 2: match the root picker's title when the server is active
+  label.textContent = remoteActive() ? 'Recent Diagrams' : 'My diagrams · saved in this browser';
   docMenu.appendChild(label);
   const listEl = document.createElement('div');
   listEl.className = 'doc-list';
@@ -1349,12 +1584,21 @@ function renderDocMenu() {
     const sub = document.createElement('span'); sub.className = 'doc-row-sub';
     sub.textContent = `${d.tables || 0} table${d.tables === 1 ? '' : 's'}`;
     open.append(nm, sub);
-    open.addEventListener('click', () => { docMenu.hidden = true; switchDoc(d.id); });
+    open.addEventListener('click', () => { hideDocMenu(); switchDoc(d.id); });
+    let av = null;
+    if (remoteActive()) {
+      // Gap 2: register the row's avatar cell with the poller (started when
+      // the menu opens); it fills itself when the diagram has people inside
+      av = document.createElement('span');
+      av.className = 'picker-avatars';
+      docMenuUnregs.push(registerPresenceCell(d.id, av));
+    }
     const del = document.createElement('button');
-    del.className = 'icon-btn doc-del'; del.textContent = '✕';
+    del.className = 'icon-btn doc-del'; del.innerHTML = TRASH;
     del.title = `Delete “${d.name}”`; del.setAttribute('aria-label', del.title);
-    del.addEventListener('click', (e) => { e.stopPropagation(); docMenu.hidden = true; deleteDoc(d.id); });
-    row.append(open, del);
+    del.addEventListener('click', (e) => { e.stopPropagation(); hideDocMenu(); deleteDoc(d.id); });
+    if (av) row.append(open, av, del);
+    else row.append(open, del);
     listEl.appendChild(row);
   }
   docMenu.appendChild(listEl);
@@ -1362,21 +1606,30 @@ function renderDocMenu() {
   const item = (text, run) => {
     const b = document.createElement('button');
     b.className = 'menu-item'; b.textContent = text;
-    b.addEventListener('click', () => { docMenu.hidden = true; run(); });
+    b.addEventListener('click', () => { hideDocMenu(); run(); });
     docMenu.appendChild(b);
   };
   item('New diagram', () => { if (newDoc()) sqlEl.focus(); });
   item('Rename…', startRename);
   item('Duplicate', () => { flushTyping(); newDoc(store.current.name + ' copy', currentContent()); });
+  // Fix 2: the full list, in the same modal the picker's "Show all" opens
+  // (no picker behind → the panel owns the presence poll while it is open)
+  if (remoteActive()) item('See all diagrams…', () => openAllPanel(store.list(), () => {}));
 }
 docBtn.addEventListener('click', (e) => {
   e.stopPropagation();
-  docMenu.hidden = !docMenu.hidden;
-  if (!docMenu.hidden) renderDocMenu();
+  if (!docMenu.hidden) { hideDocMenu(); return; }
+  docMenu.hidden = false;
+  renderDocMenu();
+  // Gap 2: poll presence while the menu is open (paints the row avatars at
+  // once, then every ~5 s); Fix 1: refresh-on-open re-renders with the fresh
+  // index and paints the rebuilt rows immediately.
+  if (remoteActive()) startPresencePolling();
+  refreshDocs().then(() => { if (!docMenu.hidden) { renderDocMenu(); if (remoteActive()) pollPresence(); } });
 });
 docBtn.addEventListener('dblclick', startRename);
 docMenu.addEventListener('click', (e) => e.stopPropagation());
-document.addEventListener('click', () => { docMenu.hidden = true; });
+document.addEventListener('click', () => { hideDocMenu(); });
 $('btn-new').addEventListener('click', () => { fileMenu.hidden = true; if (newDoc()) sqlEl.focus(); });
 syncDocUI();
 markVersions();
@@ -1397,7 +1650,7 @@ async function openDialog(kind) {
   const ctx = {
     dialect, docName: store.current.name, model: lastModel || { tables: [], relations: [], editable: true },
     versions: () => store.versions(),
-    saveVersion: (label) => { store.addVersion(versionOf({ auto: false, label })); markVersions(); toast(label ? `Saved version “${label}”` : 'Version saved'); },
+    saveVersion: (label) => { store.addVersion(versionOf({ auto: false, label })); if (remoteActive()) pushVersion(label); markVersions(); toast(label ? `Saved version “${label}”` : 'Version saved'); },
     removeVersion: (t) => { store.removeVersion(t); markVersions(); },
     restoreVersion,
     download: (name, text) => downloadText(name, text, 'text/plain'),
@@ -1499,9 +1752,11 @@ if (!isEmbed && !localStorage.getItem('dbdiga-coach')) {
 }
 
 // ---- minimap (bottom-left overview; M toggles it) ----
-const minimap = createMinimap(diagram, canvas.parentElement);
+const minimap = createMinimap(diagram, canvas.parentElement, () => (live ? live.peerCams() : []));
 minimap.setEnabled(localStorage.getItem('dbdiga-minimap') !== '0' && !isEmbed);
-diagram.onFrame = () => minimap.draw();
+// every rendered frame: redraw the overview AND announce my camera if it moved
+// (broadcastCam is throttled + change-detected, so idle frames cost a compare)
+diagram.onFrame = () => { minimap.draw(); if (live) { live.broadcastCam(); live.redrawCursors(); } };
 function toggleMinimap() {
   minimap.setEnabled(!minimap.enabled);
   localStorage.setItem('dbdiga-minimap', minimap.enabled ? '1' : '0');
@@ -1539,10 +1794,13 @@ function paletteCommands() {
     { id: 'import', label: 'Import from a database…', hint: 'Postgres · MySQL · SQLite · SQL Server', run: () => openDialog('import') },
     { id: 'versions', label: 'Version history…', run: () => openDialog('versions') },
     { id: 'compare', label: 'Compare & migrate…', hint: 'schema diff', run: () => openDialog('compare') },
-    { id: 'save-version', label: 'Save a version now', run: () => { store.addVersion(versionOf({ auto: false })); markVersions(); toast('Version saved'); } },
+    { id: 'save-version', label: 'Save a version now', run: () => { store.addVersion(versionOf({ auto: false })); if (remoteActive()) pushVersion(''); markVersions(); toast('Version saved'); } },
     ...['postgres', 'mysql', 'sqlite', 'sqlserver', 'snowflake'].map((d) => ({ id: 'sql-' + d, label: `Export SQL for ${DIALECTS[d].label}`, run: () => exportCode('sql-' + d) })),
-    { id: 'note', label: 'Add sticky note', run: () => diagram.addAnnotation('note') },
-    { id: 'group', label: 'Add group box', run: () => diagram.addAnnotation('group') },
+    // Pass G: annotation-adding commands only make sense while online
+    ...(diagram.locked ? [] : [
+      { id: 'note', label: 'Add sticky note', run: () => diagram.addAnnotation('note') },
+      { id: 'group', label: 'Add group box', run: () => diagram.addAnnotation('group') },
+    ]),
     { id: 'tables', label: 'Show tables panel', run: () => toggleTablesPanel(true) },
     { id: 'sql', label: layoutEl.classList.contains('sql-hidden') ? 'Show SQL panel' : 'Hide SQL panel', run: () => setSqlHidden(!layoutEl.classList.contains('sql-hidden')) },
     { id: 'minimap', label: minimap.enabled ? 'Hide minimap' : 'Show minimap', keys: ['M'], run: toggleMinimap },
@@ -1550,7 +1808,7 @@ function paletteCommands() {
     { id: 'example', label: 'Load example schema', run: loadExample },
   ];
   for (const d of store.list()) if (d.id !== store.currentId) cmds.push({ id: 'doc-' + d.id, label: `Open diagram: ${d.name}`, hint: `${d.tables || 0} tables`, run: () => switchDoc(d.id) });
-  if (diagram.hiddenCount() > 0) cmds.push({ id: 'show-hidden', label: `Show ${diagram.hiddenCount()} hidden table${diagram.hiddenCount() !== 1 ? 's' : ''}`, run: () => diagram.showAllHidden() });
+  if (!diagram.locked && diagram.hiddenCount() > 0) cmds.push({ id: 'show-hidden', label: `Show ${diagram.hiddenCount()} hidden table${diagram.hiddenCount() !== 1 ? 's' : ''}`, run: () => diagram.showAllHidden() });
   return cmds;
 }
 const palette = createPalette({
@@ -1582,9 +1840,11 @@ window.addEventListener('keydown', (e) => {
   } else if (typing || mod || e.altKey) {
     return;
   } else if ((e.key === 'Delete' || e.key === 'Backspace') && diagram.selectedAnno) {
+    if (diagram.locked) return;               // Pass G: frozen — no annotation deletes
     e.preventDefault();
     diagram.deleteSelectedAnnotation();
   } else if (key === 'h' && diagram.selected.size > 0) {
+    if (diagram.locked) return;               // Pass G: frozen — no hiding
     e.preventDefault();
     diagram.hideTable(null);   // hide the current selection
   } else if (key === 'f') {
@@ -1614,19 +1874,14 @@ if (typeof ResizeObserver === 'function') {
 }
 
 // ---- offline support: cache the app shell so it opens without a connection ----
+// The idle prefetch of on-demand chunks was removed as redundant: with editing
+// locked during an outage there is no new work to protect, and the SW cache
+// already serves whatever a previous online visit fetched. A cold first visit
+// that tries to export mid-freeze toasts (exportCode/openDialog hardening)
+// instead of failing silently.
 if (import.meta.env.PROD && !isEmbed && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => { /* offline support is optional */ });
-    // Once the page is idle, pull in the on-demand chunks too so every feature
-    // (all formats, exports, visual mode) is in the offline cache.
-    const warm = () => {
-      loadAllFormats().catch(() => {});
-      import('./svg-export.js').catch(() => {});
-      import('./formats/serialize.js').catch(() => {});
-      ensureVisualEditor().catch(() => {});
-    };
-    if ('requestIdleCallback' in window) requestIdleCallback(warm, { timeout: 8000 });
-    else setTimeout(warm, 4000);
   });
 }
 
@@ -1650,8 +1905,365 @@ if (isEmbed) {
 // a share link pasted into an already-open tab only changes the fragment: load it
 window.addEventListener('hashchange', () => { if (location.hash.startsWith('#s=')) location.reload(); });
 
-// ---- boot: shared link > last session > example ----
+// Open a shared diagram (#s= payload or /d/<code> short link) without
+// clobbering the diagram you were working on: it gets its own entry in My
+// diagrams — the entry the server named (knownId, short links), else one
+// keyed by content hash, reused on repeat visits. Returns the id now open, or
+// null when the caller should apply the content to the current entry in place.
+function openSharedEntry(data, knownId) {
+  if (isEmbed) return null;
+  const working = localStorage.getItem('dbdiga-sql') || '';
+  const sharedHash = hashText(data.sql || '');
+  let id = (knownId && store.get(knownId) && knownId) || (store.findByHash(sharedHash) || {}).id || null;
+  // A hash link only switches when there is something to park and the working
+  // copy isn't already this diagram; a short link always opens the diagram
+  // the server named.
+  if (!id && (!working.trim() || hashText(working) === sharedHash)) return null;
+  if (!id) { id = store.create('Shared diagram', null, { hash: sharedHash }); if (!id) return null; }
+  if (id === store.currentId) return id;
+  if (remoteActive()) reviveDoc(id);     // Pass F8: a link opens what the delete marker suppressed
+  store.open(id, working.trim() ? { sql: working, format: formatChoice, dialect, layout: loadSavedLayout() } : null);
+  markVersions(); syncDocUI();            // A5: no clear — this diagram keeps its own undo stack
+  if (live) live.retarget(id);   // phase 2: follow the shared diagram (else live starts on it below)
+  return id;
+}
+
+// Resolve a /d/<code> short link to its diagram and open it. Returns true when
+// the diagram is on screen; false means "boot normally" (404, server
+// unreachable, or an unreadable payload).
+async function openShortCode(code) {
+  let data = null;
+  try {
+    const res = await fetch(apiBase() + '/api/doc/' + encodeURIComponent(code), {
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
+    });
+    if (res.ok) data = await res.json();
+  } catch { /* offline / server hiccup → normal boot below */ }
+  if (!data || !data.id || typeof data.sql !== 'string') {
+    statusEl.textContent = 'Diagram not found';
+    statusEl.className = 'status err';
+    return false;
+  }
+  rememberDocCode(data.id, data.code);              // Share can build /d/<code> from here on
+  openSharedEntry(data, data.id);                   // park the open diagram, open this one
+  sqlEl.value = data.sql;
+  localStorage.setItem('dbdiga-sql', sqlEl.value);
+  if (data.dialect && DIALECTS[data.dialect]) { dialect = data.dialect; localStorage.setItem('dbdiga-dialect', dialect); syncDialect(); }
+  if (data.format && FORMATS[data.format]) { formatChoice = data.format; localStorage.setItem('dbdiga-format', formatChoice); syncFormat(); }
+  firstRender = true;
+  // the server's content carries its saved layout under `layout`; no saved
+  // positions (e.g. a link shared before anyone arranged) → auto-arrange
+  if (data.layout && data.layout.positions && Object.keys(data.layout.positions).length > 0)
+    rebuild({ restore: restoreOf(data.layout) });
+  else rebuild({ arrange: true });
+  saveLayout();
+  return true;
+}
+
+// ---- Pass D: picker QoL (D1 recent list + show-all, D2 row metadata + presence) ----
+
+// D2: relative time for the picker rows — "just now" under a minute, then
+// min / h / days. Invalid or future timestamps read as "just now" too.
+function relTime(ts) {
+  const t = Number(ts);
+  if (!Number.isFinite(t) || t <= 0) return 'just now';
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' min ago';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + ' h ago';
+  return Math.floor(h / 24) + ' days ago';
+}
+
+// D2: per-diagram presence avatars. While the picker (or its show-all panel)
+// is open, GET /api/presence is polled (~5 s) and every registered row cell
+// for a diagram is filled with that diagram's people. Cells register
+// themselves on creation and unregister on pick/close; the poller never
+// throws — a 404 / offline server just leaves the rows avatar-less.
+const presenceCells = new Map();          // diagram id → [avatar cell, …]
+let presenceTimer = null;
+
+function registerPresenceCell(id, cell) {
+  const arr = presenceCells.get(id) || [];
+  arr.push(cell);
+  presenceCells.set(id, arr);
+  return () => {                          // unregister (row pick / panel close)
+    const a = presenceCells.get(id);
+    if (!a) return;
+    const i = a.indexOf(cell);
+    if (i !== -1) a.splice(i, 1);
+    if (!a.length) presenceCells.delete(id);
+  };
+}
+
+function fillRowAvatars(cell, people) {
+  cell.innerHTML = '';
+  if (!people || !people.length) return;
+  for (const p of people.slice(0, 4)) {
+    const a = document.createElement('span');
+    a.className = 'pav';
+    a.style.background = p.color || '#8a8f98';
+    a.textContent = String(p.name || '?').trim().charAt(0).toUpperCase();
+    a.title = p.name;
+    cell.appendChild(a);
+  }
+  if (people.length > 4) {
+    const more = document.createElement('span');
+    more.className = 'pav more';
+    more.textContent = '+' + (people.length - 4);
+    more.title = people.length + ' people in this diagram';
+    cell.appendChild(more);
+  }
+}
+
+async function pollPresence() {
+  try {
+    const res = await fetch(apiBase() + '/api/presence', {
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
+    });
+    if (!res.ok) return;                  // 404 / server down → no avatars
+    const map = await res.json();
+    for (const [id, cells] of presenceCells)
+      for (const cell of cells) fillRowAvatars(cell, map[id]);
+  } catch { /* offline / hiccup → rows stay avatar-less */ }
+}
+
+function startPresencePolling() {
+  pollPresence();                         // paint immediately, don't wait 5 s
+  clearInterval(presenceTimer);
+  presenceTimer = setInterval(pollPresence, 5000);
+}
+function stopPresencePolling() {
+  clearInterval(presenceTimer);
+  presenceTimer = null;
+  presenceCells.clear();
+}
+
+// A picker row (D1/D2): name + "Last edited …" + the presence avatar cell.
+// Names are user data, so they go in via textContent. The cell registers with
+// the poller; `b._unreg` lets the show-all panel tidy its cells on close.
+function pickerRow(d, onPick) {
+  const b = document.createElement('button');
+  b.className = 'picker-item';
+  const main = document.createElement('span');
+  main.className = 'picker-main';
+  const name = document.createElement('span');
+  name.className = 'picker-name';
+  name.textContent = d.name;
+  const sub = document.createElement('span');
+  sub.className = 'picker-sub';
+  sub.textContent = 'Last edited ' + relTime(d.updatedAt);
+  main.append(name, sub);
+  const av = document.createElement('span');
+  av.className = 'picker-avatars';
+  const unreg = registerPresenceCell(d.id, av);
+  b.append(main, av);
+  b.addEventListener('click', () => { unreg(); onPick(); });
+  b._unreg = unreg;
+  return b;
+}
+
+// A3/D1: the root-visit picker — "Recent Diagrams": the ~6 most recently
+// edited diagrams (store.list() is newest-first) + a "Show all diagrams"
+// action opening the full scrollable list, and "New diagram" in both views.
+// It floats over the normal boot (which loads the last session behind it);
+// picking goes through switchDoc, so the open diagram is parked, live sync
+// retargets, and the address bar becomes /d/<code>. While it is open it
+// polls /api/presence (~5 s) so rows show who is inside (D2).
+function openRootPicker() {
+  if (isEmbed || !remoteActive()) return;
+  const root = document.createElement('div');
+  root.className = 'modal';
+  root.innerHTML =
+    '<div class="modal-card dlg-card" role="dialog" aria-modal="true" aria-label="Open a diagram">' +
+    '<div class="modal-head"><span class="modal-title">Recent Diagrams</span></div>' +
+    '<div class="dlg-body"><div class="dlg-list picker-list"></div>' +
+    '<div class="dlg-actions"><button class="btn ghost" data-all hidden>Show all diagrams</button>' +
+    '<button class="btn primary" data-new>＋ New diagram</button></div></div></div>';
+  const list = root.querySelector('.picker-list');
+  const allBtn = root.querySelector('[data-all]');
+  const closePicker = () => { root.remove(); stopPresencePolling(); };
+  // rebuildable so the refresh-on-open can swap in the fresh index (Fix 1);
+  // old rows unregister their presence cells first
+  const buildRows = () => {
+    for (const b of [...list.children]) if (b._unreg) b._unreg();
+    list.innerHTML = '';
+    const docs = store.list();              // newest first
+    for (const d of docs.slice(0, 6))
+      list.appendChild(pickerRow(d, () => { closePicker(); switchDoc(d.id); }));
+    if (!docs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'dlg-empty';
+      empty.textContent = 'No diagrams yet — create the first one.';
+      list.appendChild(empty);
+    }
+    if (docs.length > 6) {                  // ≤6 rows: nothing to show all of
+      allBtn.hidden = false;
+      allBtn.textContent = 'Show all diagrams (' + docs.length + ')';
+    } else allBtn.hidden = true;
+  };
+  buildRows();
+  allBtn.addEventListener('click', () => openAllPanel(store.list(), closePicker));
+  root.querySelector('[data-new]').addEventListener('click', () => { closePicker(); newDoc(); });
+  root.addEventListener('click', (e) => { if (e.target === root) closePicker(); });
+  const onEsc = (e) => { if (e.key === 'Escape') { closePicker(); document.removeEventListener('keydown', onEsc, true); } };
+  document.addEventListener('keydown', onEsc, true);
+  document.body.appendChild(root);
+  (list.querySelector('.picker-item') || root.querySelector('[data-new]')).focus();
+  // Fix 1: refresh-on-open, sequenced — fetch the fresh index, rebuild the
+  // rows with it, and only then start the presence poll, so the two never
+  // race the list. A pick before the refresh lands skips both (closePicker).
+  refreshDocs().then(() => { if (root.isConnected) { buildRows(); startPresencePolling(); } });
+}
+
+// D1: the full list — the same rows as the picker, in a second modal stacked
+// on top of it (appended later → paints above). Closing the panel (Esc /
+// backdrop / pick / New) returns to the picker behind, which stays open
+// unless a pick or New was chosen. The polling started with the picker keeps
+// feeding both views' avatar cells while either is open.
+function openAllPanel(docs, closePicker) {
+  const panel = document.createElement('div');
+  panel.className = 'modal';
+  panel.innerHTML =
+    '<div class="modal-card dlg-card" role="dialog" aria-modal="true" aria-label="All diagrams">' +
+    '<div class="modal-head"><span class="modal-title">All diagrams</span></div>' +
+    '<div class="dlg-body"><div class="dlg-list picker-list"></div>' +
+    '<div class="dlg-actions"><button class="btn primary" data-new>＋ New diagram</button></div></div></div>';
+  const list = panel.querySelector('.picker-list');
+  const rows = [];
+  let closed = false;
+  // Opened from the doc menu → no picker behind: this panel owns the presence
+  // poll while it is open (D2). Opened from the picker → the picker's poll
+  // feeds these rows' cells (they register in the shared presenceCells map).
+  const ownPolling = !presenceTimer;
+  const closePanel = () => {
+    if (closed) return;
+    closed = true;
+    for (const b of rows) if (b._unreg) b._unreg();
+    panel.remove();
+    if (ownPolling) stopPresencePolling();
+  };
+  // rebuildable so the refresh-on-open can swap in the fresh index (Fix 1)
+  const buildRows = () => {
+    for (const b of rows) if (b._unreg) b._unreg();
+    rows.length = 0;
+    list.innerHTML = '';
+    for (const d of store.list()) {
+      const row = pickerRow(d, () => { closePanel(); closePicker(); switchDoc(d.id); });
+      rows.push(row);
+      list.appendChild(row);
+    }
+  };
+  buildRows();
+  refreshDocs().then(() => { if (!closed) buildRows(); });   // Fix 1: fresh index
+  if (ownPolling) startPresencePolling();
+  panel.querySelector('[data-new]').addEventListener('click', () => { closePanel(); closePicker(); newDoc(); });
+  panel.addEventListener('click', (e) => { if (e.target === panel) closePanel(); });
+  // window capture runs before the picker's document-level handler, so Esc
+  // closes only the panel — the picker behind stays open for the next Esc
+  const onEsc = (e) => {
+    if (e.key !== 'Escape') return;
+    closePanel();
+    e.stopImmediatePropagation();
+    window.removeEventListener('keydown', onEsc, true);
+  };
+  window.addEventListener('keydown', onEsc, true);
+  document.body.appendChild(panel);
+  (list.querySelector('.picker-item') || panel.querySelector('[data-new]')).focus();
+}
+
+// ---- boot: short link > shared link > last session > example ----
 (async () => {
+  let nameReady = Promise.resolve('');          // resolves once a display name exists (A3)
+  // 0) shared org server (phase 1): hydrate localStorage BEFORE anything reads
+  // it, then rebuild the store and prefs from the hydrated keys. With no server
+  // this is a no-op and the app behaves exactly as before (localStorage only).
+  if (await hydrateRemote()) {
+    store = createStore();                       // re-read the hydrated index
+    formatChoice = localStorage.getItem('dbdiga-format') || 'auto';
+    if (!FORMATS[formatChoice]) formatChoice = 'auto';
+    syncFormat();
+    dialect = localStorage.getItem('dbdiga-dialect') || DEFAULT_DIALECT;
+    if (!DIALECTS[dialect]) dialect = DEFAULT_DIALECT;
+    syncDialect();
+    syncDocUI();
+    markVersions();
+    if (!isEmbed) nameReady = ensureUserName(); // first visit: ask who is editing
+  }
+  // write-behind source for the org server; the getter runs at save time, so it
+  // always sees the diagram that is open then (a no-op when remote is off).
+  // Deleted ids return null — saveNow skips them (A2: no resurrection).
+  registerRemoteSave(() => {
+    if (isDocDeleted(store.currentId)) return null;
+    const body = {
+      id: store.currentId,
+      sql: sqlEl.value,
+      format: formatChoice,
+      dialect,
+      layout: collectLayout(),
+      hash: hashText(sqlEl.value),
+      tables: lastModel ? lastModel.tables.length : 0,
+      name: store.current ? store.current.name : '',
+      by: userName(),
+    };
+    // Pass F3: an empty textarea while the shared doc hasn't synced yet means
+    // "we haven't seen the server's copy" — don't PUT it over the row. Once
+    // the doc has synced, empty IS the truth and the PUT may flow.
+    if (live && !live.isSynced() && !body.sql.trim()) return null;
+    return body;
+  });
+
+  // Phase 2: live multiplayer sync + presence — only when the org server
+  // answered at boot. yjs/y-websocket live in their own chunk, so a standalone
+  // (no-server) build never loads them; with no server the app stays exactly
+  // as in phase 1 (localStorage + write-behind no-op).
+  // Pass F2: an embed boot is a pure #s= snapshot — it must not join the
+  // hydrated diagram's live room (which would announce presence and follow
+  // the server's copy instead of the share payload).
+  if (remoteActive() && !isEmbed) {
+    import('./live.js').then(({ startLive }) => {
+      live = startLive({
+        sqlEl,
+        getDocId: () => store.currentId,
+        // a remote edit re-parses like typing does (same 180 ms coalescing)
+        onRemoteEdit: () => { clearTimeout(timer); timer = setTimeout(() => { timer = null; rebuild({ typing: true }); }, 180); },
+        // B1/B2: camera presence — my viewport for the peers' minimaps, their
+        // viewport for my one-shot jump, and a redraw hook when awareness moves
+        getCam: () => ({ x: diagram.cam.x, y: diagram.cam.y, scale: diagram.cam.scale, vw: diagram.viewW, vh: diagram.viewH }),
+        onJumpCam: (cam) => {
+          const s = cam.scale || 1;
+          const cx = ((cam.vw || diagram.viewW) / 2 - cam.x) / s;   // their viewport centre, world coords
+          const cy = ((cam.vh || diagram.viewH) / 2 - cam.y) / s;
+          diagram.jumpToCam({ x: diagram.viewW / 2 - cx * s, y: diagram.viewH / 2 - cy * s, scale: s });
+        },
+        onPresence: () => minimap.draw(),
+        // Pass G: the provider's connection transitions — offline freezes
+        // editing GDocs-style, online unlocks + flushes the queued work
+        onStatus: setOnline,
+        // Pass C: shared canvas state — the live Diagram for the collab seam,
+        // and the hook that follows remote state onto the canvas (Tables panel,
+        // hidden chip, layout mirror) without touching the undo stack
+        getDiagram: () => diagram,
+        onApplied: (changed) => {
+          if (changed) { renderTables(); syncHiddenChip(); }
+          saveLayoutDebounced();
+        },
+      });
+      window.__dbdigaLive = live;   // debug handle, like __dbdiga
+    }).catch((err) => console.error('Could not start live sync', err));
+  }
+
+  // A3: root visit with the org server → diagram picker overlay. switchDoc
+  // rewrites the address bar to /d/<code>, so root only happens on a fresh
+  // visit — the picker never interrupts someone mid-diagram. It waits for the
+  // name prompt so the two modals don't stack; the normal boot below runs
+  // behind it. Never fires in embed, /d/<code> or #s= boots.
+  const short = location.pathname.match(/^\/d\/([0-9A-Za-z]+)\/?$/);
+  if (remoteActive() && !isEmbed && !short && !location.hash.startsWith('#s=')) {
+    nameReady.then(openRootPicker);
+  }
+
   // Give the diagram typefaces a moment to arrive so the first paint is
   // measured with them; if they're slow, paint now and re-measure when they land.
   if (document.fonts && document.fonts.load) {
@@ -1663,20 +2275,18 @@ window.addEventListener('hashchange', () => { if (location.hash.startsWith('#s='
     await Promise.race([fonts, new Promise((r) => setTimeout(() => { late = true; r(); }, 300))]);
     if (late) fonts.then(() => diagram.refreshMetrics());
   }
-  // 1) shared link (#s=…) takes precedence
+  // 1) short link (/d/<code>) — org server only: resolve the code to a
+  // diagram and open it. Degrades gracefully: 404 / server unreachable →
+  // fall through to the normal boot below. (`short` computed above, for A3.)
+  if (short && remoteActive() && await openShortCode(short[1])) return;
+
+  // 2) shared link (#s=…) — works with or without the server
   if (location.hash.startsWith('#s=')) {
     try {
       const data = await decodeShare(location.hash.slice(3));
       // A shared link must not overwrite the diagram you were working on: it
       // opens as its own entry in My diagrams (reusing it on a repeat visit).
-      const working = localStorage.getItem('dbdiga-sql') || '';
-      const sharedHash = hashText(data.sql || '');
-      if (!isEmbed && working.trim() && hashText(working) !== sharedHash) {
-        const parked = { sql: working, format: formatChoice, dialect, layout: loadSavedLayout() };
-        const known = store.findByHash(sharedHash);
-        const id = known ? known.id : store.create('Shared diagram', null, { hash: sharedHash });
-        if (id) { store.open(id, parked); history.clear(); markVersions(); syncDocUI(); }
-      }
+      openSharedEntry(data, null);
       sqlEl.value = data.sql || '';
       localStorage.setItem('dbdiga-sql', sqlEl.value);
       if (data.dialect && DIALECTS[data.dialect]) {
@@ -1705,7 +2315,7 @@ window.addEventListener('hashchange', () => { if (location.hash.startsWith('#s='
       statusEl.className = 'status err';
     }
   }
-  // 2) last session
+  // 3) last session
   const saved = localStorage.getItem('dbdiga-sql');
   if (saved && saved.trim()) {
     sqlEl.value = saved;
@@ -1714,6 +2324,6 @@ window.addEventListener('hashchange', () => { if (location.hash.startsWith('#s='
     else rebuild();
     return;
   }
-  // 3) first visit
+  // 4) first visit
   loadExample();
 })();

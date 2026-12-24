@@ -175,9 +175,11 @@ a.btn { text-decoration: none; color: var(--text); }
 .modal-actions { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
 .modal-hint { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* floating "Tables" toggle (top-right, mirrors the zoom/tool-palette pills) */
+/* floating "Tables" toggle (top-right, mirrors the zoom/tool-palette pills).
+   D3: flex so the presence tray can seat inside the pill, left of the button */
 .tables-toggle {
   position: absolute; top: 16px; right: 16px; z-index: 6;
+  display: flex; align-items: center;
   background: var(--panel); border: 1px solid var(--border);
   border-radius: 10px; padding: 3px; box-shadow: 0 6px 20px rgba(0,0,0,.2);
 }
@@ -447,6 +449,7 @@ a.btn { text-decoration: none; color: var(--text); }
 .ve-chip.fk { cursor: default; }
 .ve-chip.fk.on { background: var(--fk, #2f6fd0); border-color: var(--fk, #2f6fd0); }
 .ve-cdel { flex: none; border: 0; background: transparent; color: var(--muted); cursor: pointer; width: 22px; height: 24px; border-radius: 5px; font-size: 14px; }
+.ve-cdel svg { width: 13px; height: 13px; }
 .ve-cdel:hover { background: var(--border); color: #ef6a6a; }
 .ve-add-col {
   margin-top: 4px; width: 100%; border: 1px dashed var(--border); background: transparent; color: var(--muted);
@@ -486,6 +489,69 @@ a.btn { text-decoration: none; color: var(--text); }
 }
 #sql::placeholder { color: var(--muted); }
 #sql::selection { background: rgba(90,167,255,0.30); }
+
+/* ---------- live presence (phase 2): peer avatars + carets over the editor ---------- */
+/* D3: who's editing — the tray sits on the canvas inside the Tables pill
+   (avatars left of the button, "and you" trailing, divider between), so it
+   reads as one group and never collides with the bottom-corner controls */
+.presence {
+  display: flex; align-items: center; flex: none;
+  margin-right: 2px; padding-right: 8px;
+  border-right: 1px solid var(--border);
+}
+/* the trailing tag — "and you" with peers, "Only you" solo (Gap 1); my own
+   chip is not drawn (D3) */
+.presence .you-tag {
+  font-size: 10px; font-weight: 600; color: var(--muted);
+  padding: 2px 7px; margin-left: 2px; border-radius: 999px;
+  background: var(--panel-2); white-space: nowrap;
+}
+.presence .peer-avatar {
+  width: 22px; height: 22px; border-radius: 50%;
+  display: grid; place-items: center;
+  font-size: 10px; font-weight: 700; color: #fff;
+  background: var(--panel-2);            /* overridden inline per peer colour */
+  border: 2px solid var(--panel);
+  margin-left: -6px;
+}
+.presence .peer-avatar:first-child { margin-left: 0; }
+/* B2: peer chips are clickable — clicking jumps to that peer's view */
+.presence .peer-avatar.clickable { cursor: pointer; transition: transform .12s, filter .12s; }
+.presence .peer-avatar.clickable:hover { transform: scale(1.15); filter: brightness(1.2); }
+.presence .peer-avatar.jumped { animation: chip-jump .4s ease; }
+@keyframes chip-jump { 0% { transform: scale(1); } 40% { transform: scale(1.4); } 100% { transform: scale(1); } }
+/* remote carets: a coloured bar + name flag, painted over the textarea */
+.peer-carets { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 3; }
+.peer-caret { position: absolute; width: 2px; border-radius: 1px; }
+/* C3/B1: a peer's selected text range — one translucent rect per visual line
+   fragment, in the peer's colour (GDocs-style); painted under the caret */
+.peer-sel { position: absolute; border-radius: 2px; }
+.peer-flag {
+  position: absolute; top: -14px; left: -1px;
+  font-size: 9.5px; font-weight: 600; line-height: 1.5; letter-spacing: 0;
+  color: #fff; padding: 1px 5px 2px; border-radius: 5px 5px 5px 0;
+  white-space: nowrap; text-transform: none;
+}
+.peer-flag.beside { top: 0; left: 3px; }   /* first line: no room above — flag to the right */
+
+/* ---------- E1: peer canvas cursors (Canva-style pointer presence) ---------- */
+/* DOM layer over the canvas pane: each peer's world-coord pointer rides MY
+   camera into screen space every frame, lerped for smoothness. The name flag
+   fades while the peer is idle (E2) — the glyph stays, so you know they're
+   still here — and reappears on their motion or a nearby hover. */
+.peer-cursors { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 4; }
+.peer-cursor { position: absolute; left: 0; top: 0; will-change: transform; }
+.peer-cursor .cglyph {
+  display: block; margin: -2px 0 0 -4px;   /* arrow tip lands on the pointer */
+  filter: drop-shadow(0 1px 2px rgba(0,0,0,.35));
+}
+.peer-cursor .cflag {
+  position: absolute; left: 12px; top: 12px;
+  font-size: 9.5px; font-weight: 600; line-height: 1.5;
+  color: #fff; padding: 1px 5px 2px; border-radius: 5px 5px 5px 0;
+  white-space: nowrap; transition: opacity .35s;
+}
+.peer-cursor .cflag.idle { opacity: 0; }
 
 /* note text editor (multi-line annotation) */
 textarea.anno-edit {
@@ -752,6 +818,16 @@ body.embed .minimap { display: none !important; }
   border: 2px solid var(--border); border-top-color: var(--accent);
   animation: spin .7s linear infinite;
 }
+/* Pass G: GDocs-style "Reconnecting…" chip — sits just below the top-centre
+   chip row (hidden-chip / busy-chip live at top:12–14px), muted-yellow tint,
+   spinner inherited from .busy-chip::before */
+.reconnect-chip { top: 50px; border-color: #d8b74a; color: var(--muted); }
+.reconnect-chip::before { border-top-color: #d8b74a; }
+/* frozen editing: the presence tray + peer cursors go away — peers are
+   unreachable while the socket is down, so showing them would be a lie */
+body.offline .presence { display: none; }
+body.offline .peer-cursors { display: none; }
+#sql[readonly] { cursor: default; }
 
 /* ---------- drop-a-file overlay ---------- */
 .drop-overlay {
@@ -849,7 +925,9 @@ body.embed .minimap { display: none !important; }
 .doc-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .doc-row-sub { flex: none; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .doc-del { width: 26px; height: 26px; font-size: 11px; opacity: 0; }
+.doc-del svg { width: 14px; height: 14px; }
 .doc-row:hover .doc-del, .doc-del:focus-visible { opacity: 1; }
+.dlg-del svg { width: 14px; height: 14px; }
 
 /* ---------- table colour swatches in the context menu ---------- */
 .ctx-colors { display: flex; gap: 6px; padding: 7px 8px 9px; border-bottom: 1px solid var(--border); margin-bottom: 5px; }
@@ -940,6 +1018,37 @@ body.embed .minimap { display: none !important; }
 .dlg-mark { flex: none; width: 14px; text-align: center; font-family: var(--mono); font-weight: 700; }
 .dlg-change.add .dlg-mark { color: #5fbf83; }
 .dlg-change.drop .dlg-mark { color: #e06c6c; }
+
+/* root picker (A3/D1): diagram rows — name + "Last edited …" + presence avatars */
+.picker-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  font: inherit; font-size: 13.5px; font-weight: 500; color: var(--text);
+  background: transparent; border: 0; border-radius: 9px;
+  padding: 8px 10px; cursor: pointer;
+}
+.picker-item:hover, .picker-item:focus-visible { background: var(--panel-2); outline: none; }
+.picker-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-sub { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* D2: who is inside this diagram — small overlapping initial chips,
+   filled by the /api/presence poll while the picker/panel/doc menu is open
+   (Gap 2 reuses these cells for the dropdown's rows) */
+.picker-avatars { display: flex; align-items: center; flex: none; }
+.picker-avatars .pav {
+  width: 18px; height: 18px; border-radius: 50%;
+  display: grid; place-items: center;
+  font-size: 9px; font-weight: 700; color: #fff;
+  border: 2px solid var(--panel); margin-left: -5px;
+}
+.picker-avatars .pav:first-child { margin-left: 0; }
+.picker-avatars .pav.more {
+  width: auto; min-width: 18px; padding: 0 4px; border-radius: 9px;
+  background: var(--panel-2); color: var(--muted); font-size: 8.5px;
+}
+
+/* destructive confirm (A2): the delete button in confirmModal */
+.btn.danger { color: #e06c6c; border-color: rgba(224, 108, 108, .45); }
+.btn.danger:hover { background: rgba(224, 108, 108, .12); border-color: #e06c6c; }
 .dlg-change.change .dlg-mark { color: #e0a23c; }
 
 /* ---------- About / guides / FAQ (below the app) ---------- */

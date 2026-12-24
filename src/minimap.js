@@ -5,13 +5,14 @@ import { THEMES } from './renderer.js';
 
 const W = 188, H = 124, PAD = 8;
 
-export function createMinimap(diagram, mount) {
+export function createMinimap(diagram, mount, getPeerCams) {
   const el = document.createElement('canvas');
   el.className = 'minimap';
   el.setAttribute('aria-label', 'Diagram overview — click or drag to move around');
   el.setAttribute('role', 'img');
   el.hidden = true;
   mount.appendChild(el);
+  const peersSrc = getPeerCams || (() => []);   // B1: peers' broadcast cameras ([] standalone)
   const ctx = el.getContext('2d');
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   el.width = W * dpr; el.height = H * dpr;
@@ -44,6 +45,15 @@ export function createMinimap(diagram, mount) {
     // include the viewport, so the view box is always on the map
     x0 = Math.min(x0, vx0); y0 = Math.min(y0, vy0);
     x1 = Math.max(x1, vx0 + vw); y1 = Math.max(y1, vy0 + vh);
+    // B1: peer viewports keep their rects on the map too, however far away
+    const peers = peersSrc();
+    for (const p of peers) {
+      const c = p && p.cam;
+      if (!c || !c.scale) continue;
+      x0 = Math.min(x0, -c.x / c.scale); y0 = Math.min(y0, -c.y / c.scale);
+      x1 = Math.max(x1, -c.x / c.scale + (c.vw || diagram.viewW) / c.scale);
+      y1 = Math.max(y1, -c.y / c.scale + (c.vh || diagram.viewH) / c.scale);
+    }
     const bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
     const k = Math.min((W - PAD * 2) / bw, (H - PAD * 2) / bh);
     const ox = (W - bw * k) / 2, oy = (H - bh * k) / 2;
@@ -71,6 +81,25 @@ export function createMinimap(diagram, mount) {
     ctx.strokeStyle = theme.edgeHi;
     ctx.lineWidth = 1.5;
     ctx.strokeRect(rx + 0.75, ry + 0.75, Math.max(0, rw - 1.5), Math.max(0, rh - 1.5));
+
+    // B1: peer viewports — the region each peer is looking at, in their colour.
+    // Their window size may differ from mine, so use their broadcast vw/vh
+    // (falling back to mine); the name label tells peers apart at a glance.
+    for (const p of peers) {
+      const c = p && p.cam;
+      if (!c || !c.scale) continue;
+      const col = p.color || '#5a9cf8';
+      const prx = X(-c.x / c.scale), pry = Y(-c.y / c.scale);
+      const prw = (c.vw || diagram.viewW) / c.scale * k, prh = (c.vh || diagram.viewH) / c.scale * k;
+      ctx.fillStyle = hexA(col, 0.10);
+      ctx.fillRect(prx, pry, prw, prh);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(prx + 0.75, pry + 0.75, Math.max(0, prw - 1.5), Math.max(0, prh - 1.5));
+      ctx.font = '600 9px sans-serif';
+      ctx.fillStyle = col;
+      ctx.fillText(String(p.name || '?').slice(0, 14), prx + 3, Math.max(9, pry - 3));
+    }
   }
 
   // pointer -> move the camera so the pressed point is at the view centre
