@@ -1596,8 +1596,10 @@ docBtn.addEventListener('click', (e) => {
   // Gap 2: poll presence while the menu is open (paints the row avatars at
   // once, then every ~5 s); Fix 1: refresh-on-open re-renders with the fresh
   // index and paints the rebuilt rows immediately.
-  if (remoteActive()) startPresencePolling();
-  refreshDocs().then(() => { if (!docMenu.hidden) { renderDocMenu(); if (remoteActive()) pollPresence(); } });
+  // P5.1: the presence poll's single timer also refreshes the index and
+  // re-renders the rows while the menu stays open — a peer's rename / new
+  // diagram / delete shows up within ~5 s, without reopening anything.
+  if (remoteActive()) startPresencePolling(() => { if (!docMenu.hidden) renderDocMenu(); });
 });
 docBtn.addEventListener('dblclick', startRename);
 docMenu.addEventListener('click', (e) => e.stopPropagation());
@@ -1978,6 +1980,7 @@ function relTime(ts) {
 // throws — a 404 / offline server just leaves the rows avatar-less.
 const presenceCells = new Map();          // diagram id → [avatar cell, …]
 let presenceTimer = null;
+let listRefreshHook = null;               // P5.1: the open menu's row renderer — run on each tick
 
 function registerPresenceCell(id, cell) {
   const arr = presenceCells.get(id) || [];
@@ -2024,14 +2027,26 @@ async function pollPresence() {
   } catch { /* offline / hiccup → rows stay avatar-less */ }
 }
 
-function startPresencePolling() {
-  pollPresence();                         // paint immediately, don't wait 5 s
+// P5.1: one timer while a menu is open — the presence fill AND the list
+// refresh ride the same ~5 s tick, so a peer's rename / new diagram / delete
+// shows up in open rows without reopening anything. The owner's hook
+// re-renders its rows (they re-register their cells) only while it is open;
+// the tick then fills the fresh cells right away.
+async function tickPresenceList() {
+  await refreshDocs();
+  if (listRefreshHook) listRefreshHook();
+  await pollPresence();
+}
+function startPresencePolling(onListRefresh) {
+  listRefreshHook = onListRefresh || null;
+  tickPresenceList();                     // paint + refresh immediately, don't wait 5 s
   clearInterval(presenceTimer);
-  presenceTimer = setInterval(pollPresence, 5000);
+  presenceTimer = setInterval(tickPresenceList, 5000);
 }
 function stopPresencePolling() {
   clearInterval(presenceTimer);
   presenceTimer = null;
+  listRefreshHook = null;
   presenceCells.clear();
 }
 
@@ -2109,7 +2124,13 @@ function openRootPicker() {
   // Fix 1: refresh-on-open, sequenced — fetch the fresh index, rebuild the
   // rows with it, and only then start the presence poll, so the two never
   // race the list. A pick before the refresh lands skips both (closePicker).
-  refreshDocs().then(() => { if (root.isConnected) { buildRows(); startPresencePolling(); } });
+  // Fix 1 / P5.1: the refresh-on-open rides the presence poll's single timer
+  // — its immediate tick fetches the fresh index, rebuilds the rows with it
+  // and fills the avatars in that order, and every later tick does the same
+  // while the picker stays open (peer renames / creates / deletes show up
+  // without reopening). A pick before the refresh lands skips both
+  // (closePicker).
+  startPresencePolling(() => { if (root.isConnected) buildRows(); });
 }
 
 // D1: the full list — the same rows as the picker, in a second modal stacked
@@ -2151,8 +2172,12 @@ function openAllPanel(docs, closePicker) {
     }
   };
   buildRows();
-  refreshDocs().then(() => { if (!closed) buildRows(); });   // Fix 1: fresh index
-  if (ownPolling) startPresencePolling();
+  // Fix 1 / P5.1: when this panel owns the poll, its single timer refreshes
+  // the index + rebuilds the rows + fills avatars every tick while open;
+  // when the picker behind owns it, that poll feeds these rows' cells and a
+  // one-shot refresh still picks up the fresh index.
+  if (ownPolling) startPresencePolling(() => { if (!closed) buildRows(); });
+  else refreshDocs().then(() => { if (!closed) buildRows(); });
   panel.querySelector('[data-new]').addEventListener('click', () => { closePanel(); closePicker(); newDoc(); });
   panel.addEventListener('click', (e) => { if (e.target === panel) closePanel(); });
   // window capture runs before the picker's document-level handler, so Esc
