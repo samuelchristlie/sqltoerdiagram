@@ -35,7 +35,7 @@ export function createVisualEditor(opts) {
       ${chip('unique', 'u', 'U', c.unique)}
       ${chip('nn', 'nn', 'NN', c.nn)}
       ${c.fk ? `<span class="ve-chip fk on" title="Foreign key">FK</span>` : ''}
-      <button class="ve-cdel" data-act="del-col" title="Delete column" aria-label="Delete column">✕</button>
+      <button class="ve-cdel" data-act="del-col" title="Delete column" aria-label="Delete column">${TRASH}</button>
     </div>`;
   }
 

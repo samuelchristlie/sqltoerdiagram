@@ -6,6 +6,8 @@ import { SQL_DIALECTS } from './formats/sql-out.js';
 import { parseSchema as parseSQL } from './parser.js';
 import { composeSnapshot, toBlob, BACKDROPS } from './snapshot.js';
 
+const TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6"/></svg>';
+
 const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -119,13 +121,15 @@ export function openVersionsDialog(ctx) {
       return;
     }
     for (const v of versions) {
+      const delBtn = h('button', { class: 'icon-btn dlg-del', 'aria-label': 'Delete this version', title: 'Delete this version', onclick: () => { ctx.removeVersion(v.t); render(); } });
+      delBtn.innerHTML = TRASH;
       list.append(h('div', { class: 'dlg-row' },
         h('div', { class: 'dlg-row-main' },
           h('div', { class: 'dlg-row-title', text: v.label || (v.auto ? 'Auto-saved version' : 'Saved version') }),
           h('div', { class: 'dlg-row-sub', text: `${when(v.t)} · ${v.tables} table${v.tables !== 1 ? 's' : ''}` })),
         h('button', { class: 'btn ghost', text: 'Compare', title: 'See what changed since this version', onclick: () => { dlg.close(); openCompareDialog(ctx, v.t); } }),
         h('button', { class: 'btn outline', text: 'Restore', title: 'Go back to this version (you can undo)', onclick: () => { dlg.close(); ctx.restoreVersion(v); } }),
-        h('button', { class: 'icon-btn', 'aria-label': 'Delete this version', title: 'Delete this version', text: '✕', onclick: () => { ctx.removeVersion(v.t); render(); } }),
+        delBtn,
       ));
     }
   }
