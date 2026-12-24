@@ -3,10 +3,11 @@
 //   navigations (HTML)   network-first, cached copy only when offline — so a
 //                        new deploy is always picked up immediately
 //   /assets/* (hashed)   cache-first — the filename changes when the content does
+//   /api/*               never cached — the org server is the source of truth
 //   other same-origin    stale-while-revalidate (icons, manifest)
 //
-// Nothing here ever sees a schema: diagrams live in the URL fragment and
-// localStorage, neither of which reaches the network.
+// Standalone (no org server), nothing here ever sees a schema: diagrams live in
+// the URL fragment and localStorage, neither of which reaches the network.
 const CACHE = 'sqltoerd-v1';
 
 self.addEventListener('install', (e) => {
@@ -34,6 +35,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;       // analytics etc. go straight to the network
+  if (url.pathname.startsWith('/api/')) return;          // org-server data: always network, never cached
 
   if (req.mode === 'navigate') {
     e.respondWith(

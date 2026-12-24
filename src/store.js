@@ -90,6 +90,19 @@ export function createStore(storage = globalThis.localStorage) {
       try { storage.removeItem('dbdiga-doc-' + id); storage.removeItem('dbdiga-ver-' + id); } catch { /* ignore */ }
       return write(INDEX, index);
     },
+    // Fix 1: adopt the server's fresh index (menu/picker refresh-on-open), so
+    // peer deletes / renames / creates show up without a reload. This tab's
+    // open diagram stays selected — and if the server no longer lists it (a
+    // peer deleted it), its local entry is kept: the open tab owns it until it
+    // leaves, and the next write-behind PUT revives the row (documented
+    // last-write-wins). Returns false when the payload isn't a doc array.
+    refresh(docs) {
+      if (!Array.isArray(docs)) return false;
+      const cur = entry(index.current);
+      index.docs = docs.slice();
+      if (cur && !index.docs.some((d) => d.id === cur.id)) index.docs.push(cur);
+      return write(INDEX, index);
+    },
 
     // ---- version history (newest first) ----
     versions(id = index.current) { return read('dbdiga-ver-' + id, []); },
