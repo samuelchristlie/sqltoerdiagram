@@ -1,5 +1,7 @@
 node_modules/
 dist/
+storage/
+.probe-*.mjs
 *.local
 .DS_Store
 .wrangler/
