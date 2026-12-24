@@ -63,30 +63,6 @@
   }
   </script>
 
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "FAQPage",
-    "mainEntity": [
-      { "@type": "Question", "name": "How do I create an ER diagram from SQL?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Paste your SQL CREATE TABLE statements into the editor and SQL to ER Diagram instantly renders an interactive entity-relationship diagram. Drag tables to arrange them, then export as PNG or SVG." } },
-      { "@type": "Question", "name": "How do I convert SQL to a diagram online?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Paste your SQL CREATE TABLE statements or DDL and SQL to ER Diagram instantly converts them into an interactive diagram you can drag, arrange and export to PNG, SVG, Mermaid, DBML or PlantUML — a free online SQL-to-diagram converter, no signup." } },
-      { "@type": "Question", "name": "Is this a SQL schema visualizer?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. It visualizes any SQL database schema as an entity-relationship diagram — every table, column, key and foreign-key relationship — and works with PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Oracle, Snowflake and BigQuery." } },
-      { "@type": "Question", "name": "Which SQL dialects are supported?",
-        "acceptedAnswer": { "@type": "Answer", "text": "It parses standard CREATE TABLE and ALTER TABLE DDL and works with PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Oracle, Snowflake and BigQuery syntax, including primary keys, foreign keys, unique and not-null constraints." } },
-      { "@type": "Question", "name": "Is it free?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. SQL to ER Diagram is completely free and open source, with no account or sign-up required." } },
-      { "@type": "Question", "name": "Is my data private? Does my SQL get uploaded?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Everything runs locally in your browser. Your SQL schema is never uploaded to or stored on any server." } },
-      { "@type": "Question", "name": "Can I export the diagram?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. You can export a high-resolution PNG or a vector SVG, save the full project as a file, or copy a shareable link that encodes the diagram in the URL." } },
-      { "@type": "Question", "name": "Do I need to install anything?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No installation needed. It runs entirely in your web browser on both desktop and mobile." } }
-    ]
-  }
-  </script>
   <link rel="icon" href="/favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="icon" type="image/png" sizes="96x96" href="/icon-96.png" />
@@ -242,7 +218,6 @@
       <!-- status bar: what was parsed, and anything that couldn't be -->
       <div class="editor-status">
         <span id="status" class="status" role="status"></span>
-        <a class="about-link" href="#about" title="What this is, guides and FAQ">About &amp; FAQ ↓</a>
       </div>
     </section>
 
@@ -333,81 +308,6 @@
     </div>
   </main>
   </div>
-
-  <!-- About, guides and FAQ: real page content below the app (matches the FAQ schema) -->
-    <section class="about" id="about" aria-label="About SQL to ER Diagram">
-    <div class="about-inner">
-      <h2>SQL to ER Diagram — free online SQL diagram generator &amp; schema visualizer</h2>
-      <p>SQL to ER Diagram is a free, open-source tool that <strong>converts a SQL schema into a
-        diagram</strong> — an interactive entity-relationship diagram (ERD) — right in your browser.
-        Paste your <code>CREATE TABLE</code> statements or raw DDL and instantly visualize tables,
-        columns, primary keys, foreign keys and relationships. Use it as a <strong>SQL diagram
-        generator</strong>, a <strong>SQL schema visualizer</strong>, or a <strong>SQL-to-ERD
-        converter</strong> — it works with PostgreSQL, MySQL, SQLite, SQL Server, Oracle, MariaDB,
-        Snowflake and BigQuery. Drag tables, auto-arrange the layout, add notes, and export to PNG,
-        SVG, Mermaid, DBML or PlantUML. Nothing is uploaded — your schema stays on your machine. It
-        also reads <a href="/prisma/">Prisma schemas</a>, DBML, Mermaid, SQLAlchemy, Django, Sequelize and TypeORM.
-        It's part of <a href="https://yourbrowsercandoit.com/" target="_blank" rel="noopener">yourbrowsercandoit.com</a>,
-        a collection of free tools that run entirely in your browser — nothing uploaded.</p>
-      <h2>Guides &amp; converters</h2>
-      <ul>
-        <li><a href="/examples/">Database schema examples gallery</a></li>
-        <li><a href="/postgresql/">PostgreSQL to ER diagram</a></li>
-        <li><a href="/mysql/">MySQL to ER diagram</a></li>
-        <li><a href="/sqlite/">SQLite to ER diagram</a></li>
-        <li><a href="/sql-server/">SQL Server to ER diagram</a></li>
-        <li><a href="/oracle/">Oracle to ER diagram</a></li>
-        <li><a href="/mariadb/">MariaDB to ER diagram</a></li>
-        <li><a href="/snowflake/">Snowflake to ER diagram</a></li>
-        <li><a href="/bigquery/">BigQuery to ER diagram</a></li>
-        <li><a href="/prisma/">Prisma schema visualizer</a></li>
-        <li><a href="/dbml/">DBML to ER diagram</a></li>
-        <li><a href="/mermaid/">Mermaid to ER diagram</a></li>
-        <li><a href="/plantuml/">PlantUML to ER diagram</a></li>
-        <li><a href="/sqlalchemy/">SQLAlchemy to ER diagram</a></li>
-        <li><a href="/sequelize/">Sequelize to ER diagram</a></li>
-        <li><a href="/typeorm/">TypeORM to ER diagram</a></li>
-        <li><a href="/django/">Django to ER diagram</a></li>
-        <li><a href="/ddl-to-er-diagram/">DDL to ER diagram</a></li>
-        <li><a href="/sql-to-mermaid/">SQL to Mermaid converter</a></li>
-        <li><a href="/sql-to-dbml/">SQL to DBML converter</a></li>
-        <li><a href="/sql-to-plantuml/">SQL to PlantUML converter</a></li>
-        <li><a href="/prisma-to-dbml/">Prisma to DBML converter</a></li>
-        <li><a href="/dbml-to-mermaid/">DBML to Mermaid converter</a></li>
-        <li><a href="/dbml-to-er-diagram/">DBML to ER diagram</a></li>
-        <li><a href="/mermaid-to-erd/">Mermaid to ERD</a></li>
-      </ul>
-      <h2>Frequently asked questions</h2>
-      <h3>How do I create an ER diagram from SQL?</h3>
-      <p>Paste your SQL <code>CREATE TABLE</code> statements into the editor and SQL to ER
-        Diagram instantly renders an interactive entity-relationship diagram. Drag tables to
-        arrange them, then export as PNG or SVG.</p>
-      <h3>How do I convert SQL to a diagram online?</h3>
-      <p>Paste your SQL <code>CREATE TABLE</code> statements or DDL and the tool instantly converts
-        them into an interactive diagram you can drag, arrange and export to PNG, SVG, Mermaid, DBML
-        or PlantUML — a free online SQL-to-diagram converter, no signup.</p>
-      <h3>Is this a SQL schema visualizer?</h3>
-      <p>Yes. It visualizes any SQL database schema as an entity-relationship diagram — every table,
-        column, key and foreign-key relationship — and works with PostgreSQL, MySQL, MariaDB, SQLite,
-        SQL Server, Oracle, Snowflake and BigQuery.</p>
-      <h3>Which SQL dialects are supported?</h3>
-      <p>It parses standard <code>CREATE TABLE</code> and <code>ALTER TABLE</code> DDL and works
-        with PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Oracle, Snowflake and BigQuery syntax,
-        including primary keys, foreign keys, unique and not-null constraints.</p>
-      <h3>Is it free?</h3>
-      <p>Yes. SQL to ER Diagram is completely free and open source, with no account or sign-up
-        required.</p>
-      <h3>Is my data private? Does my SQL get uploaded?</h3>
-      <p>Everything runs locally in your browser. Your SQL schema is never uploaded to or stored
-        on any server.</p>
-      <h3>Can I export the diagram?</h3>
-      <p>Yes. You can export a high-resolution PNG or a vector SVG, save the full project as a
-        file, or copy a shareable link that encodes the diagram in the URL.</p>
-      <h3>Do I need to install anything?</h3>
-      <p>No installation needed. It runs entirely in your web browser on both desktop and mobile.</p>
-    </div>
-    </section>
-
 
   <script type="module" src="/src/main.js"></script>
 </body>

@@ -81,7 +81,7 @@ body {
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
-/* the tool fills exactly one screen; About / guides / FAQ sit below it */
+/* the tool fills exactly one screen */
 .app-shell {
   display: flex;
   flex-direction: column;
@@ -969,10 +969,6 @@ body.offline .peer-cursors { display: none; }
 .empty-card { border-style: dashed; }
 .empty-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 18px; }
 
-/* ---------- status bar link ---------- */
-.about-link { margin-left: auto; flex: none; font-size: 12px; color: var(--muted); text-decoration: none; }
-.about-link:hover { color: var(--accent); }
-
 /* ---------- dialogs (import / versions / compare) ---------- */
 .dlg-card { width: min(560px, 100%); max-height: min(86vh, 760px); }
 .dlg-card.wide { width: min(860px, 100%); }
@@ -1051,28 +1047,12 @@ body.offline .peer-cursors { display: none; }
 .btn.danger:hover { background: rgba(224, 108, 108, .12); border-color: #e06c6c; }
 .dlg-change.change .dlg-mark { color: #e0a23c; }
 
-/* ---------- About / guides / FAQ (below the app) ---------- */
-.about { border-top: 1px solid var(--border); background: var(--panel); padding: 56px 22px 72px; }
-.about-inner { max-width: 760px; margin: 0 auto; font-size: 15.5px; line-height: 1.65; color: var(--muted); }
-.about-inner h2 { color: var(--text); font-size: 24px; line-height: 1.25; letter-spacing: -0.02em; margin: 44px 0 12px; }
-.about-inner h2:first-child { margin-top: 0; font-size: 30px; }
-.about-inner h3 { color: var(--text); font-size: 16.5px; letter-spacing: -0.01em; margin: 24px 0 4px; }
-.about-inner p { margin: 0 0 12px; }
-.about-inner strong { color: var(--text); font-weight: 600; }
-.about-inner a { color: var(--accent); text-decoration: none; }
-.about-inner a:hover { text-decoration: underline; }
-.about-inner code { font-family: var(--mono); font-size: .88em; background: var(--panel-2); border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px; color: var(--text); }
-.about-inner ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 6px 18px; }
-body.embed .about, body.embed .about-link { display: none !important; }
-
 @media (max-width: 720px) {
   .doc-wrap { margin-left: 4px; padding-left: 6px; }
   .doc-btn { max-width: 120px; }
   #link-github { display: none; }
   .coach { bottom: 116px; right: 12px; }
   .dlg-cols { grid-template-columns: 1fr; }
-  .about { padding: 36px 18px 48px; }
-  .about-inner h2:first-child { font-size: 24px; }
 }
 
 /* phones: one tidy top-bar row (theme + GitHub live in the ⌘K palette / About) */
