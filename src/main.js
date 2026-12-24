@@ -859,6 +859,7 @@ formatMenu.addEventListener('click', (e) => {
   syncFormat();
   formatMenu.hidden = true;
   rebuild({ arrange: true });   // re-parse with the chosen format
+  if (live) live.setMeta({ dialect, format: formatChoice });   // P5.3: peers follow
 });
 document.addEventListener('click', () => { formatMenu.hidden = true; });
 
@@ -894,6 +895,7 @@ dialectMenu.addEventListener('click', (e) => {
   // Pass F7: a dialect change carries no content delta — without queueing here
   // the write-behind never sees it and the server keeps the old dialect.
   if (remoteActive()) queueRemoteSave();
+  if (live) live.setMeta({ dialect, format: formatChoice });   // P5.3: peers follow
   dialectMenu.hidden = true;
 });
 document.addEventListener('click', () => { dialectMenu.hidden = true; });
@@ -2128,9 +2130,6 @@ function openRootPicker() {
   document.addEventListener('keydown', onEsc, true);
   document.body.appendChild(root);
   (list.querySelector('.picker-item') || root.querySelector('[data-new]')).focus();
-  // Fix 1: refresh-on-open, sequenced — fetch the fresh index, rebuild the
-  // rows with it, and only then start the presence poll, so the two never
-  // race the list. A pick before the refresh lands skips both (closePicker).
   // Fix 1 / P5.1: the refresh-on-open rides the presence poll's single timer
   // — its immediate tick fetches the fresh index, rebuilds the rows with it
   // and fills the avatars in that order, and every later tick does the same
@@ -2275,6 +2274,22 @@ function openAllPanel(docs, closePicker) {
         onApplied: (changed) => {
           if (changed) { renderTables(); syncHiddenChip(); }
           saveLayoutDebounced();
+        },
+        // P5.3: follow a peer's dialect/format choice live — the doc wins
+        // while peers are here, this tab's stored pref wins on boot (joining
+        // never applies the doc's meta), so a reload doesn't fight it. The
+        // applied choice is stored like any menu pick, and F7's queue carries
+        // it to the server row.
+        onMeta: (m) => {
+          if (m && m.dialect && DIALECTS[m.dialect] && m.dialect !== dialect) {
+            dialect = m.dialect; localStorage.setItem('dbdiga-dialect', dialect); syncDialect();
+            if (remoteActive()) queueRemoteSave();
+          }
+          if (m && m.format && FORMATS[m.format] && m.format !== formatChoice) {
+            formatChoice = m.format; localStorage.setItem('dbdiga-format', formatChoice); syncFormat();
+            if (remoteActive()) queueRemoteSave();
+            rebuild({ arrange: true });   // re-parse with the new format, like the menu does
+          }
         },
       });
       window.__dbdigaLive = live;   // debug handle, like __dbdiga

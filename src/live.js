@@ -70,7 +70,7 @@ function sessionColor() {
  *   syncCanvasLive: () => void } | null}
  *   null when no org server is reachable
  */
-export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, onPresence, onStatus, getDiagram, onApplied }) {
+export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, onPresence, onStatus, getDiagram, onApplied, onMeta }) {
   if (!remoteActive()) return null;
 
   // presence identity: phase 1's display name + a stable per-session colour
@@ -83,6 +83,8 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
   let ydoc = null, ytext = null, provider = null;
   let docId = null;
   let bound = false;   // the textarea is driven by the shared doc after the first sync
+  let pendingMeta = null;   // P5.3: a dialect/format change made before the socket opened (writes drop while unconnected) — the first bind flushes it
+  let bootMeta = true;      // P5.3: true until this bind's first sync completes — the doc's existing meta rides the sync in, and "local pref wins on boot" means it is captured, not applied
 
   // ---- textarea → shared doc: diff the common prefix/suffix, apply the middle.
   // Covers typing, deletes, selection replacement and pastes as one Yjs op.
@@ -102,6 +104,22 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
     }, 'local');
   }
   sqlEl.addEventListener('input', () => { if (bound) applyLocalEdit(sqlEl.value); });
+
+  // P5.3: write the current dialect/format into the shared meta map so open
+  // tabs follow a collaborator's choice live. A write before the first sync
+  // would drop (y-websocket has no queue), so it parks and the first bind
+  // flushes it — the boot choice stays "local pref wins": joining never
+  // applies the doc's meta, only later live changes do.
+  function flushMeta() {
+    if (!bound || !pendingMeta || !ydoc) return;
+    const m = pendingMeta;
+    pendingMeta = null;
+    const meta = ydoc.getMap('meta');
+    ydoc.transact(() => {
+      if (m.dialect !== undefined) meta.set('dialect', m.dialect);
+      if (m.format !== undefined) meta.set('format', m.format);
+    }, 'meta');
+  }
 
   // ---- shared doc → textarea: take the doc's text, keep the view where it is
   function docToTextarea() {
@@ -492,12 +510,22 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
     if (provider) { provider.destroy(); ydoc.destroy(); }
     docId = id;
     bound = false;
+    bootMeta = true;   // P5.3: every bind (boot, retarget) re-arms the boot suppression
     ydoc = new Y.Doc();
     collab.bind(ydoc);          // Pass C: the canvas-state roots ride this doc
     ytext = ydoc.getText('sql');
     ytext.observe((change) => {
       if (change.transaction.origin === 'local') return;   // our own echo
       if (docToTextarea() && onRemoteEdit) onRemoteEdit(); // re-parse like typing does
+    });
+    // P5.3: dialect/format changes ride a shared meta map — a peer's choice
+    // reaches open tabs within a second. Own writes carry origin 'meta' and
+    // skip the echo; remote ones apply through onMeta.
+    const metaMap = ydoc.getMap('meta');
+    metaMap.observe((ev) => {
+      if (bootMeta) return;                                // the join's sync carries the doc's meta in — captured, not applied (local pref wins on boot)
+      if (ev.transaction.origin === 'meta') return;        // our own echo
+      if (onMeta) onMeta({ dialect: metaMap.get('dialect') || null, format: metaMap.get('format') || null });
     });
     provider = new WebsocketProvider(apiBase(), 'sync/' + encodeURIComponent(id), ydoc);
     provider.awareness.setLocalStateField('user', { ...selfState(), cursor: -1, selEnd: -1 });   // B1: announce with my camera too
@@ -515,6 +543,7 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
       if (synced && onStatus) onStatus(true);   // a full sync is also "online"
       if (!synced || bound) return;
       bound = true;
+      bootMeta = false;   // P5.3: the join's sync has landed — later meta changes are live ones
       if (ytext.toString() === '') {
         // The server had nothing for this diagram: seed the shared text from
         // what this browser has (phase-1 hydration / local edits). The server
@@ -532,6 +561,9 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
       // connect (step1 → this client answers step2). Both folds are idempotent.
       collab.applyAll();
       collab.seed();
+      // P5.3: a dialect/format change made before the socket opened parked in
+      // pendingMeta — the write would have dropped on the closed socket
+      flushMeta();
       // Gap 1: the tray must exist for a solo user too — render it after the
       // first sync as well (connect() renders, but a retarget's peer states
       // arrive with the sync, and a solo user sees no awareness change after).
@@ -563,6 +595,12 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
     // the textarea shows one thing while the shared doc keeps the old text,
     // peers never see the change, and the doc reverts it on reload.
     applyText: () => { if (bound) applyLocalEdit(sqlEl.value); },
+    // P5.3: a dialect/format change rides the shared doc so open tabs follow
+    // it live; the menu handlers call this, peers apply it via onMeta
+    setMeta: (m) => {
+      pendingMeta = { dialect: m.dialect ?? null, format: m.format ?? null };
+      if (bound) flushMeta();
+    },
     _debug: () => ({
       docId, bound,
       connected: !!(provider && provider.wsconnected),

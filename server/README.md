@@ -188,6 +188,12 @@ version rows. `content` is stored as JSON `{sql,format,dialect,layout,tables}`.
   after the first server sync — with no server the app stays exactly phase 1
   (localStorage + write-behind). The chunk (yjs + y-websocket, 102.21 kB) is
   lazy-imported, so standalone builds never load it.
+- **Shared meta map (P5.3)**: `Y.Map('meta')` carries `{dialect, format}` — a
+  peer's dialect/format switch rides the doc, so open tabs follow within a
+  second. The joiner's boot keeps its own local pref: the doc's existing meta
+  is captured during the join's sync rather than applied, so a reload never
+  fights a peer's choice; later live changes apply. A write made before the
+  socket opens parks and flushes on the first bind (y-websocket has no queue).
 - **Testing**: `npm run test:sync` runs `test/sync.test.mjs` against a running
   server (two y-websocket clients in Node: converge, live edits both ways,
   awareness relay, persistence, reconnect re-hydration, `?doc=` variant, and
