@@ -167,10 +167,11 @@ export function attachSync(server, store) {
 
     ws.on('message', (data, isBinary) => {
       if (!isBinary) {
-        // Forward-looking seam: a JSON text frame could carry {type:'auth',by}
-        // to attribute a room to a named user. Nothing sends one today (y-websocket
-        // speaks binary; the flush below attributes via awareness `user.name`),
-        // so the branch stays dormant rather than dead weight.
+        // Accounts phase (kept, dormant): a JSON text frame could carry
+        // {type:'auth',by} to attribute a room to a named user. Nothing sends
+        // one today — y-websocket speaks binary, and the flush attributes
+        // saves via awareness `user.name` — so the branch waits for the
+        // accounts phase rather than being dead weight.
         try {
           const m = JSON.parse(String(data));
           if (m && m.type === 'auth') e.by = String(m.by || '').slice(0, 40);
