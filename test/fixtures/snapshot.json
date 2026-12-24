@@ -1,4 +1,29 @@
 {
+  "dbml-blocks.dbml": {
+    "format": "dbml",
+    "tables": [
+      {
+        "name": "iam_roles",
+        "columns": [
+          "id | integer | pk",
+          "name | varchar"
+        ]
+      },
+      {
+        "name": "iam_users",
+        "columns": [
+          "id | integer | pk",
+          "username | varchar(255) | notnull",
+          "role_id | integer | fk",
+          "deleted_at | timestamp"
+        ]
+      }
+    ],
+    "relations": [
+      "iam_users(role_id) -> iam_roles(id)"
+    ],
+    "warnings": []
+  },
   "diagram.mmd": {
     "format": "mermaid",
     "tables": [

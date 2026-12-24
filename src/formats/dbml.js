@@ -28,6 +28,29 @@ function splitRef(ref) {
   return parts.map((p) => p.trim());
 }
 
+// Blank out nested { ... } blocks (indexes, checks, Note, records) while keeping
+// line breaks, so their contents are never read as column definitions.
+function stripBlocks(s) {
+  let out = s, i = 0;
+  while (i < out.length) {
+    const c = out[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const q = c;
+      i++;
+      while (i < out.length && out[i] !== q) i += out[i - 1] === '\\' ? 2 : 1;
+      i++;
+      continue;
+    }
+    if (c !== '{') { i++; continue; }
+    const b = balanced(out, i, '{', '}');
+    if (!b) break;
+    const lineStart = out.lastIndexOf('\n', i) + 1;
+    out = out.slice(0, lineStart) + out.slice(lineStart, b[1] + 1).replace(/[^\n]/g, ' ') + out.slice(b[1] + 1);
+    i = b[1] + 1;
+  }
+  return out;
+}
+
 export function parseDBML(text) {
   // drop comments
   let t = (text || '').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
@@ -42,14 +65,14 @@ export function parseDBML(text) {
     const name = bare(headRaw);
     const b = balanced(t, m.index, '{', '}');
     if (!b) continue;
-    const body = t.slice(b[0], b[1]);
+    const body = stripBlocks(t.slice(b[0], b[1]));
     const table = makeTable(name);
 
     for (let line of body.split('\n')) {
       line = line.trim();
       if (!line) continue;
-      // skip nested blocks/notes
-      if (/^(Note|indexes|note)\b/i.test(line)) continue;
+      // skip single-line notes / stray block keywords
+      if (/^(Note|indexes|note|checks|check|records)\b/i.test(line)) continue;
       if (line === '}' || line.startsWith('}')) continue;
       // settings bracket
       let settings = '';

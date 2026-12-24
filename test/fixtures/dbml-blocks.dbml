@@ -1,0 +1,30 @@
+Table iam_users {
+  id integer [pk]
+  username varchar(255) [not null]
+  role_id integer [ref: > iam_roles.id]
+  deleted_at timestamp
+
+  Note: 'users table'
+
+  indexes {
+    username [unique, name: 'uq_iam_users_username', note: 'full unique: usernames are never reused']
+    role_id [name: 'idx_iam_users_role_id_live', note: 'WHERE deleted_at IS NULL']
+  }
+
+  check {
+    `username::text = lower(username::text)` [name: 'chk_iam_users_username_lowercase']
+  }
+
+  checks {
+    `deleted_at IS NULL OR id > 0` [name: 'chk_iam_users_state']
+  }
+
+  records (id, username) {
+    1, 'alice'
+  }
+}
+
+Table iam_roles {
+  id integer [pk]
+  name varchar
+}
