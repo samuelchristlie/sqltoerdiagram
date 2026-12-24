@@ -173,6 +173,16 @@ version rows. `content` is stored as JSON `{sql,format,dialect,layout,tables}`.
   nobody in them are omitted; a client with no server gets the `/api` 404 and
   simply shows no avatars. The picker row avatars (`src/main.js`,
   `fillRowAvatars`) cap at 4 initials + a "+N" chip.
+- **Departure at close (P4)**: a socket close IS the departure signal — the
+  server remembers which clientID rides each connection (a `cids` map fed by
+  the awareness relay's `origin`), and on close removes that state from the
+  room and broadcasts the removal (a missing state encodes as null; receivers
+  delete the cid from their awareness and redraw — cursors, chips, minimap
+  rects, presence rows) instead of everyone lingering for y-protocols' TTL GC
+  (outdatedTimeout 30 s + 3 s sweep ≈ 33 s), which stays as the backstop for
+  sockets whose close the server never sees. `GET /api/presence` reflects
+  departures at once; a hard-killed client's kernel sends the FIN, so even a
+  SIGKILL'd Chrome drops its ghosts in ~100 ms.
 - **Client seam**: `src/live.js` binds the textarea to `doc.getText('sql')`
   (prefix/suffix diff on `input`, doc→textarea on remote changes) and only
   after the first server sync — with no server the app stays exactly phase 1

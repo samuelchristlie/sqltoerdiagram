@@ -46,7 +46,7 @@ const messageQueryAwareness = 3;
  * }} store
  */
 export function attachSync(server, store) {
-  const docs = new Map();   // diagram id → { ydoc, awareness, conns:Set, timer, by }
+  const docs = new Map();   // diagram id → { ydoc, awareness, conns:Set, timer, by, cids:Map<ws,cid> }
 
   const entryFor = (id) => {
     let e = docs.get(id);
@@ -61,7 +61,7 @@ export function attachSync(server, store) {
       if (sql) ydoc.getText('sql').insert(0, sql);
     }
     const awareness = new Awareness(ydoc);
-    e = { ydoc, awareness, conns: new Set(), timer: null, by: '' };
+    e = { ydoc, awareness, conns: new Set(), timer: null, by: '', cids: new Map() };
     docs.set(id, e);
 
     // every change — a client's edit, or our own seed — is relayed to the
@@ -82,6 +82,9 @@ export function attachSync(server, store) {
     awareness.on('update', ({ added, updated, removed }, origin) => {
       const changed = added.concat(updated).concat(removed);
       if (!changed.length) return;
+      // P4: remember which clientID rides this socket (origin = the ws a frame
+      // came from), so its close can drop it from the room at once
+      if (added.length && e.conns.has(origin)) e.cids.set(origin, added[added.length - 1]);
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, messageAwareness);
       encoding.writeVarUint8Array(encoder, encodeAwarenessUpdate(awareness, changed));
@@ -202,6 +205,18 @@ export function attachSync(server, store) {
 
     ws.on('close', () => {
       e.conns.delete(ws);
+      // P4: the room hears the departure now. y-protocols' TTL GC (30 s + a
+      // 3 s sweep ≈ 33 s) stays as the backstop for sockets whose close the
+      // server never sees — but a close event IS the signal: dropping this
+      // socket's state fires the awareness relay above, which broadcasts the
+      // removal (a missing state encodes as null; receivers delete the cid
+      // from their awareness and redraw — cursors, chips, minimap rects,
+      // presence rows) instead of everyone lingering for the GC.
+      const cid = e.cids.get(ws);
+      if (cid !== undefined) {
+        e.cids.delete(ws);
+        if (e.awareness.states.has(cid)) removeAwarenessStates(e.awareness, [cid], null);
+      }
       if (e.conns.size) return;
       // last client left: flush now, tell the others the doc emptied, tear down
       flush(e, id);
