@@ -179,6 +179,9 @@ function applySnapshot(snap) {
       syncFormat();
     }
     sqlEl.value = snap.sql;
+    // P5.2: undo/redo ride the shared doc too — the same gap as a version
+    // restore had (the doc kept the undone text and reverted it on reload)
+    if (live) live.applyText();
     rebuild({
       restore: {
         positions: snap.positions, annotations: snap.annotations, hidden: snap.hidden, colors: snap.colors,
@@ -1613,6 +1616,10 @@ function restoreVersion(v) {
   if (v.dialect && DIALECTS[v.dialect]) { dialect = v.dialect; localStorage.setItem('dbdiga-dialect', dialect); syncDialect(); }
   if (v.format && FORMATS[v.format] && v.format !== formatChoice) { formatChoice = v.format; localStorage.setItem('dbdiga-format', formatChoice); syncFormat(); }
   sqlEl.value = v.sql || '';
+  // P5.2: the restore rides the shared doc, not just the textarea — peers see
+  // it within a second, and a reload converges on the doc instead of reverting
+  // to the pre-restore text. Canvas state already rides F1's restoring push.
+  if (live) live.applyText();
   rebuild({ restore: restoreOf(v.layout || {}) });
   toast(`Restored ${v.label ? `“${v.label}”` : 'that version'}`, { action: { label: 'Undo', run: undo } });
 }

@@ -558,6 +558,11 @@ export function startLive({ sqlEl, getDocId, onRemoteEdit, getCam, onJumpCam, on
     applyCanvas: () => collab.applyAll(),
     seedCanvas: () => collab.seed(),
     syncCanvasLive: () => collab.syncLive(),
+    // P5.2: a programmatic value change (version restore, undo/redo) must ride
+    // the same diff-and-transact path the 'input' listener uses — otherwise
+    // the textarea shows one thing while the shared doc keeps the old text,
+    // peers never see the change, and the doc reverts it on reload.
+    applyText: () => { if (bound) applyLocalEdit(sqlEl.value); },
     _debug: () => ({
       docId, bound,
       connected: !!(provider && provider.wsconnected),
