@@ -9,7 +9,7 @@ import { createMinimap } from './minimap.js';
 import { createHistory } from './history.js';
 import { createPalette } from './palette.js';
 import { createStore, hashText } from './store.js';
-import { hydrateRemote, remoteActive, apiBase, docCode, ensureDocCode, rememberDocCode, deleteRemoteDoc, isDocDeleted, reviveDoc, flushRemoteSave, fetchDocContent, retryDeletes, ensureUserName, userName, registerRemoteSave, queueRemoteSave, pushVersion, refreshIndex } from './remote-store.js';
+import { hydrateRemote, remoteActive, apiBase, docCode, ensureDocCode, rememberDocCode, deleteRemoteDoc, isDocDeleted, reviveDoc, flushRemoteSave, fetchDocContent, fetchServerVersions, retryDeletes, ensureUserName, userName, registerRemoteSave, queueRemoteSave, pushVersion, refreshIndex } from './remote-store.js';
 import { TABLE_COLORS, TABLE_COLOR_ORDER, THEMES, THEME_LIST } from './renderer.js';
 import { DIALECTS, DEFAULT_DIALECT } from './dialects.js';
 import { highlightSQL } from './highlight.js';
@@ -1622,6 +1622,29 @@ async function openDialog(kind) {
   const ctx = {
     dialect, docName: store.current.name, model: lastModel || { tables: [], relations: [], editable: true },
     versions: () => store.versions(),
+    relTime,
+    // P2: fold the org server's version rows into this browser's history so
+    // the dialog can show everyone's work. Dedupe by content (label + auto +
+    // SQL hash) rather than timestamp: this browser's clock and the server's
+    // don't line up, but the same version has the same content — and the copy
+    // already here ("this browser") wins over the server's row for it.
+    // Hydrated rows carry src:'server' + the author's name for the row tags.
+    syncServerVersions: async () => {
+      if (!remoteActive()) return;
+      const rows = await fetchServerVersions();
+      const have = new Set(store.versions().map((v) => (v.label || '') + '|' + (v.auto ? 1 : 0) + '|' + hashText(v.sql || '')));
+      for (const r of rows) {
+        const key = (r.label || '') + '|' + (r.auto ? 1 : 0) + '|' + hashText(r.sql || '');
+        if (have.has(key)) continue;
+        have.add(key);
+        store.addVersion({
+          t: r.t, label: r.label || null, auto: !!r.auto, by: r.by || null, src: 'server',
+          sql: r.sql || '', format: r.format || 'auto', dialect: r.dialect || null,
+          layout: r.layout || null, tables: r.tables || 0, kind: 'sql',
+        });
+      }
+      markVersions();
+    },
     saveVersion: (label) => { store.addVersion(versionOf({ auto: false, label })); if (remoteActive()) pushVersion(label); markVersions(); toast(label ? `Saved version “${label}”` : 'Version saved'); },
     removeVersion: (t) => { store.removeVersion(t); markVersions(); },
     restoreVersion,

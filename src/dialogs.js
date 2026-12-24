@@ -147,8 +147,12 @@ export function openVersionsDialog(ctx) {
   const dlg = dialog('Version history');
   const name = h('input', { class: 'dlg-input', type: 'text', placeholder: 'Name this version (optional)', maxlength: '60', 'aria-label': 'Version name' });
   const list = h('div', { class: 'dlg-list' });
-  const save = () => { ctx.saveVersion(name.value.trim()); name.value = ''; render(); };
+  const save = () => { ctx.saveVersion(name.value.trim()); name.value = ''; render(); ctx.syncServerVersions().then(render); };
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+
+  // P2: every row says where it came from — this browser's own copies, or the
+  // org server's ("server · edited by X", the editor's display name).
+  const srcTag = (v) => (v.src === 'server' ? (v.by ? 'server · edited by ' + v.by : 'server') : 'this browser');
 
   function render() {
     const versions = ctx.versions();
@@ -158,24 +162,30 @@ export function openVersionsDialog(ctx) {
       return;
     }
     for (const v of versions) {
-      const delBtn = h('button', { class: 'icon-btn dlg-del', 'aria-label': 'Delete this version', title: 'Delete this version', onclick: () => { ctx.removeVersion(v.t); render(); } });
-      delBtn.innerHTML = TRASH;
-      list.append(h('div', { class: 'dlg-row' },
+      const row = h('div', { class: 'dlg-row' },
         h('div', { class: 'dlg-row-main' },
           h('div', { class: 'dlg-row-title', text: v.label || (v.auto ? 'Auto-saved version' : 'Saved version') }),
-          h('div', { class: 'dlg-row-sub', text: `${when(v.t)} · ${v.tables} table${v.tables !== 1 ? 's' : ''}` })),
+          h('div', { class: 'dlg-row-sub', text: `${srcTag(v)} · ${ctx.relTime(v.t)} · ${v.tables} table${v.tables !== 1 ? 's' : ''}` })),
         h('button', { class: 'btn ghost', text: 'Compare', title: 'See what changed since this version', onclick: () => { dlg.close(); openCompareDialog(ctx, v.t); } }),
         h('button', { class: 'btn outline', text: 'Restore', title: 'Go back to this version (you can undo)', onclick: () => { dlg.close(); ctx.restoreVersion(v); } }),
-        delBtn,
-      ));
+      );
+      // Server rows get no delete button: the org server owns that history
+      // (7-day trim) — deleting it here would only re-arrive on the next open.
+      if (v.src !== 'server') {
+        const delBtn = h('button', { class: 'icon-btn dlg-del', 'aria-label': 'Delete this version', title: 'Delete this version', onclick: () => { ctx.removeVersion(v.t); render(); } });
+        delBtn.innerHTML = TRASH;
+        row.append(delBtn);
+      }
+      list.append(row);
     }
   }
   dlg.body.append(
-    h('p', { class: 'dlg-lead', text: `Versions of “${ctx.docName}” are kept in this browser. Restoring one can be undone.` }),
+    h('p', { class: 'dlg-lead', text: `Versions of “${ctx.docName}” are kept in this browser — and on the org server, when one is running. Restoring one can be undone.` }),
     h('div', { class: 'dlg-inline' }, name, h('button', { class: 'btn primary', text: 'Save version', onclick: save })),
     list,
   );
   render();
+  ctx.syncServerVersions().then(render);   // server rows arrive async — re-render when they land
   name.focus();
 }
 

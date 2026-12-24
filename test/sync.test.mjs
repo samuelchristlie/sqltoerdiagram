@@ -66,7 +66,8 @@ A.doc.transact(() => A.text.insert(0, 'CREATE TABLE users (id INTEGER PRIMARY KE
   ok(sql === 'CREATE TABLE users (id INTEGER PRIMARY KEY);', 'persisted SQL matches exactly (no duplication)');
   ok(/^[0-9A-Za-z]{6}$/.test(code), 'the sync flush assigns a 6-char base62 short code');
   const versions = await (await fetch(BASE + '/api/versions/' + id)).json();
-  ok(versions.length >= 1 && /edited by Alice/.test(versions[0].label || ''), 'an automatic version row is pushed, attributed by awareness name');
+  // P2: attribution moved from the label ('edited by X') into the `by` column
+  ok(versions.length >= 1 && versions[0].by === 'Alice', 'an automatic version row is pushed, attributed by awareness name');
 }
 
 // ---- 3) a second client converges on the server's doc ----

@@ -63,6 +63,15 @@ if (!db.prepare('PRAGMA table_info(diagrams)').all().some((c) => c.name === 'cod
   db.exec('ALTER TABLE diagrams ADD COLUMN code TEXT');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS diagrams_by_code ON diagrams(code)');
 
+// P2 migration: proper version attribution. Older automatic rows carried the
+// editor's name inside the label ('edited by <name>'); move it into a `by`
+// column so the client can tag rows by source + author, and free the label
+// for what it means on every other row (the version's own name).
+if (!db.prepare('PRAGMA table_info(versions)').all().some((c) => c.name === 'by')) {
+  db.exec('ALTER TABLE versions ADD COLUMN by TEXT');
+  db.exec(`UPDATE versions SET by = substr(label, 11), label = NULL WHERE label LIKE 'edited by %'`);
+}
+
 // ---- short URL codes: ~6-char base62, one per diagram ----
 // Deliberately dot-free and otherwise URL-safe: the code sits in a path
 // segment (/d/<code>) and must survive the SPA fallback's path.extname check.
@@ -107,7 +116,7 @@ const upsertDoc = db.prepare(`
   INSERT INTO diagrams (id, name, updated_at, content) VALUES (?,?,?,?)
   ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at, content = excluded.content
 `);
-const addVersion = db.prepare('INSERT INTO versions (diagram_id, t, label, auto, content) VALUES (?,?,?,?,?)');
+const addVersion = db.prepare('INSERT INTO versions (diagram_id, t, label, auto, content, by) VALUES (?,?,?,?,?,?)');
 const listVersions = db.prepare('SELECT * FROM versions WHERE diagram_id = ? ORDER BY t DESC, id DESC');
 
 // ---- automatic version cadence + trim (A4) ----
@@ -124,12 +133,15 @@ const trimAuto = db.prepare(`
     AND id NOT IN (SELECT id FROM versions WHERE diagram_id = ? AND auto = 1 ORDER BY t DESC, id DESC LIMIT 1)
 `);
 // Push an automatic version row unless the last one is younger than the
-// window; trims expired rows either way. Returns true when a row was added.
-function pushAutoVersion(id, t, label, content) {
+// window; trims expired rows either way. The editor's display name goes in
+// the `by` column (P2) — automatic rows carry no label of their own, the
+// dialog titles them "Auto-saved version" and tags the author. Returns true
+// when a row was added.
+function pushAutoVersion(id, t, by, content) {
   const last = lastAutoAt.get(id);
   let added = false;
   if (!last || t - last.t > VERSION_WINDOW) {
-    addVersion.run(id, t, label, 1, content);
+    addVersion.run(id, t, null, 1, content, by ? String(by).slice(0, 40) : null);
     added = true;
   }
   trimAuto.run(id, t - VERSION_TTL, id);
@@ -217,7 +229,7 @@ app.put('/api/doc/:id', (req, res) => {
   upsertDoc.run(req.params.id, name, now, content);
   revive.run(req.params.id);                       // an intentional upsert re-opens a deleted id (A2)
   if (changed)
-    pushAutoVersion(req.params.id, now, b.by ? 'edited by ' + String(b.by).slice(0, 40) : null, content);
+    pushAutoVersion(req.params.id, now, b.by, content);
   // first contact assigns the short URL code (existing rows keep theirs)
   res.json({ ok: true, id: req.params.id, hash, updatedAt: now, versioned: changed, code: ensureCode(req.params.id) });
 });
@@ -236,16 +248,18 @@ app.post('/api/version/:id', (req, res) => {
     tables: Number(b.tables) || 0,
   });
   const t = Date.now();
-  addVersion.run(req.params.id, t, cleanName(b.label) || null, 0, content);
+  addVersion.run(req.params.id, t, cleanName(b.label) || null, 0, content, b.by ? String(b.by).slice(0, 40) : null);
   res.json({ ok: true, t });
 });
 
 // Version list, newest first — same shape the client's versions dialog expects.
+// `by` is the editor's display name (P2): the dialog tags server rows
+// "server · edited by <name>"; older rows migrated from the label carry it too.
 app.get('/api/versions/:id', (req, res) => {
   const rows = listVersions.all(req.params.id);
   res.json(rows.map((r) => {
     const c = contentOf(r);
-    return { t: r.t, label: r.label, auto: !!r.auto, tables: c.tables || 0, sql: c.sql, format: c.format, dialect: c.dialect, layout: c.layout };
+    return { t: r.t, label: r.label, auto: !!r.auto, by: r.by || null, tables: c.tables || 0, sql: c.sql, format: c.format, dialect: c.dialect, layout: c.layout };
   }));
 });
 
@@ -300,7 +314,7 @@ const persistSql = (id, sql, by) => {
     tables: Number(prev.tables) || 0,
   });
   upsertDoc.run(id, (row && row.name) || 'Untitled diagram', Date.now(), content);
-  if (changed) pushAutoVersion(id, Date.now(), by ? 'edited by ' + String(by).slice(0, 40) : null, content);
+  if (changed) pushAutoVersion(id, Date.now(), by, content);
   ensureCode(id);   // diagrams first seen only through live sync get their /d/ code here too
   return true;      // false = the delete marker swallowed the write (A2)
 };

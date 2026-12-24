@@ -265,6 +265,24 @@ function saveNow() {
   }).catch(() => { lastKey = ''; });     // failed: retry on the next change
 }
 
+// P2: the org server's version rows for the open diagram. The list endpoint
+// carries each row's full snapshot (sql/format/dialect/layout), so a server
+// version restores straight from it — no second fetch. [] when no server is
+// active or the fetch fails; the versions dialog then just shows local rows.
+export async function fetchServerVersions() {
+  if (!active || !getBody) return [];
+  const body = getBody();
+  if (!body || !body.id) return [];
+  try {
+    const res = await fetch(API + '/api/versions/' + encodeURIComponent(body.id), {
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : [];
+  } catch { return []; }
+}
+
 // Explicit named version (the app's "Save a version now"): records the open
 // diagram's current content server-side under `label`.
 export function pushVersion(label) {

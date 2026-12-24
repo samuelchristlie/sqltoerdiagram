@@ -43,8 +43,11 @@ localStorage exactly as before.
 - **Name prompt**: on the first visit against the server (no
   `dbdiga-user-name` in localStorage) a small modal asks for a display name;
   it is stored in the browser and sent as `by` with every save. The server
-  records auto-versions labelled `edited by <name>`. The prompt is skipped in
-  embed mode (`?embed=1`) and when no server is reachable.
+  records it on version rows in the `by` column, and the client's version
+  dialog tags them "server · edited by <name>". Older rows that carried the
+  name inside the label (`edited by <name>`) are migrated into the column on
+  boot. The prompt is skipped in embed mode (`?embed=1`) and when no server
+  is reachable.
 - **Dev override**: point the client at another origin with `VITE_API_BASE`
   (e.g. in `.env.local`) or `window.__DBDIGA_API` (set before boot). The
   server sends permissive CORS headers for that case.
@@ -59,8 +62,8 @@ localStorage exactly as before.
 | GET    | `/api/list`         | `{ index: { current, docs:[{id,name,updatedAt,tables,hash,code}] } }` — the index **without** content blobs; the client's refresh-on-open (doc menu / picker / show-all panel) fetches it when they open |
 | GET    | `/api/doc/:id`      | that diagram's content JSON |
 | PUT    | `/api/doc/:id`      | body `{sql,format,dialect,layout,hash,tables,name?,by?}` → upsert; updates `updated_at`; pushes an automatic version row when the SQL hash changed (**throttled**, see below) |
-| POST   | `/api/version/:id`  | body `{label,sql,format,dialect,layout,tables?,by?}` → adds an explicit named version (does not touch the diagram). `by` is accepted but **ignored** — attribution rides in `label` |
-| GET    | `/api/versions/:id` | version list, newest first: `[{t,label,auto,tables,sql,format,dialect,layout}]` |
+| POST   | `/api/version/:id`  | body `{label,sql,format,dialect,layout,tables?,by?}` → adds an explicit named version (does not touch the diagram). `by` (the editor's display name) is stored on the row for attribution |
+| GET    | `/api/versions/:id` | version list, newest first: `[{t,label,auto,by,tables,sql,format,dialect,layout}]` — `by` may be null; the client's dialog tags server rows "server · edited by <by>" |
 | DELETE | `/api/doc/:id`      | removes the diagram, its versions and its Yjs sync state, and marks the id in `deleted_docs` so background writers don't resurrect it |
 | GET    | `/api/presence`     | `{ <diagramId>: [{ name, color }, …] }` — who is in which diagram **right now**, derived from the live y-websocket rooms' awareness states (Pass D); ids with nobody in them are omitted |
 
@@ -229,9 +232,20 @@ Client-side only (the one server addition is `GET /api/list`, above):
 
 ## Notes for future agents
 
-- Version history lives **server-side** here; the client's version dialog
-  still reads the local `dbdiga-ver-<id>` keys. The two tracks coexist —
-  hydrating server versions into localStorage is a possible next step.
+- Version history now lives in **both** tracks, deliberately: the client's
+  dialog shows its local rows ("this browser") merged with the server's rows
+  ("server · edited by <name>") — fetched on open and after saving, deduped
+  by content (label + auto + SQL hash, not timestamp: the clocks differ), and
+  stored in the same `dbdiga-ver-<id>` keys with `src: 'server'` + `by`.
+  Server rows restore straight from the snapshot the list endpoint carries
+  (no second fetch) and have **no delete button** — the server owns that
+  history (7-day trim), so a local delete would only re-arrive on the next
+  open. Standalone (no server) the dialog is local-only, exactly as before.
+- **Sync seam (P3)**: `attachSync` returns only `{ presence }` — everything
+  the HTTP layer consumes, nothing speculative. The JSON `{type:'auth',by}`
+  text-frame branch in `onConn` is kept **dormant** as the accounts-phase
+  seam (nothing sends one today; saves are attributed via awareness
+  `user.name`), so it documents intent without being dead weight.
 - The client never deletes/creates diagrams remotely except through PUT
   upserts: `newDoc()` creates a local id, and the write-behind upserts it to
   the server on the first save.
