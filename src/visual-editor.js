@@ -8,6 +8,10 @@
 //            addColumn(tableKey) -> newName · addTable() -> {key,name} · deleteTable(tableKey)
 //            focusTable(tableKey)
 
+// The styled confirm modal (P1): this chunk is lazy like the editor itself,
+// so importing it here costs nothing until the visual view is first opened.
+import { confirmModal } from './dialogs.js';
+
 const CHEVRON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
 const TARGET = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>';
 const TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6"/></svg>';
@@ -18,6 +22,7 @@ export function createVisualEditor(opts) {
   const { mount, getModel, getDialect, getEditable, getFormatLabel, actions } = opts;
   const expanded = new Set();      // table keys currently expanded
   let focusAfter = null;           // {key, col} — input to focus after next render
+  let pendingDelete = false;       // a confirm modal is open — ignore a second trash click
 
   function typeOptions() {
     const d = getDialect ? getDialect() : null;
@@ -98,7 +103,7 @@ export function createVisualEditor(opts) {
   const tableKeyOf = (el) => el.closest('.ve-table')?.dataset.key;
   const colOf = (el) => el.closest('.ve-col')?.dataset.col;
 
-  mount.addEventListener('click', (e) => {
+  mount.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
@@ -110,7 +115,14 @@ export function createVisualEditor(opts) {
       actions.focusTable(key);
     } else if (act === 'del-table') {
       const t = getModel().tables.find(x => x.key === key);
-      if (t && window.confirm(`Delete table "${t.name}" and its columns?`)) actions.deleteTable(key);
+      // Styled modal instead of the native window.confirm (P1) — the guard
+      // keeps a second trash click from stacking a second dialog while one
+      // is open (the native confirm blocked re-entry; this one doesn't).
+      if (!t || pendingDelete) return;
+      pendingDelete = true;
+      const ok = await confirmModal('Delete table', `Delete “${t.name}” and its columns? This can’t be undone.`);
+      pendingDelete = false;
+      if (ok) actions.deleteTable(key);
     } else if (act === 'del-col') {
       actions.deleteColumn(key, colOf(btn));
     } else if (act === 'tog') {

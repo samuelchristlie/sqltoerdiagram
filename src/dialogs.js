@@ -63,6 +63,43 @@ const when = (t) => {
   return sameDay ? `Today, ${time}` : `${d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' })}, ${time}`;
 };
 
+// Styled yes/no modal reusing the app's .modal / .dlg-* styles (the native
+// window.confirm can't be styled, blocks the thread, and looks foreign here).
+// Resolves true on confirm / Enter, false on cancel / Escape / backdrop.
+// Shared by main.js (diagram delete) and the visual editor (table delete) —
+// both reach it through this chunk, so no caller ever needs a native dialog.
+export function confirmModal(title, text, confirmLabel) {
+  return new Promise((resolve) => {
+    const root = document.createElement('div');
+    root.className = 'modal';
+    root.innerHTML =
+      '<div class="modal-card dlg-card" role="dialog" aria-modal="true">' +
+      '<div class="modal-head"><span class="modal-title"></span></div>' +
+      '<div class="dlg-body"><p class="dlg-lead"></p>' +
+      '<div class="dlg-actions"><button class="btn ghost" data-no>Cancel</button>' +
+      '<button class="btn danger" data-yes></button></div></div></div>';
+    root.querySelector('.modal-title').textContent = title;   // textContent: names are user data
+    root.querySelector('.dlg-lead').textContent = text;
+    const yes = root.querySelector('[data-yes]');
+    yes.textContent = confirmLabel || 'Delete';
+    const done = (v) => {
+      root.remove();
+      document.removeEventListener('keydown', onKey, true);
+      resolve(v);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); done(false); }
+      else if (e.key === 'Enter') { e.stopPropagation(); done(true); }
+    };
+    yes.addEventListener('click', () => done(true));
+    root.querySelector('[data-no]').addEventListener('click', () => done(false));
+    root.addEventListener('click', (e) => { if (e.target === root) done(false); });
+    document.addEventListener('keydown', onKey, true);        // capture: outranks the app's shortcuts
+    yes.focus();
+    document.body.appendChild(root);
+  });
+}
+
 // ---------- Import from a database ----------
 export function openImportDialog(ctx) {
   const dlg = dialog('Import from a database', { wide: true });
