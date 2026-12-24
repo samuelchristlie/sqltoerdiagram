@@ -12,6 +12,12 @@
 //   2  auth                  accepted, ignored (no accounts yet)
 //   3  query-awareness       answered with the peers currently on this diagram
 //
+// JSON TEXT frames are the H1 proposal channel (see the channel block below):
+// {type:'propose'|'accept'|'undo',…} in, {type:'proposal'|'proposals'|
+// 'proposal-status',…} out — bots propose line replacements, humans decide,
+// and the server re-checks the anchor at accept time. y-websocket never sees
+// a text frame (the client wraps its onmessage), so the two channels coexist.
+//
 // Persistence — every ~1 s of quiescence, and when the last client leaves:
 //   * the merged SQL is written back into `diagrams` (content + updated_at +
 //     an automatic version row when the hash changed — same rules as the
@@ -28,10 +34,23 @@ import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness';
+import { hashText } from '../src/store.js';       // same FNV-1a the client uses (anchor hashes)
 
 const messageSync = 0;
 const messageAwareness = 1;
 const messageQueryAwareness = 3;
+
+// H1: a proposal's id — ~10-char base62, dot-free like the short codes.
+const ID_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const newProposalId = () => Array.from({ length: 10 }, () => ID_CHARS[(Math.random() * ID_CHARS.length) | 0]).join('');
+
+// The proposal's wire shape (what the channel broadcasts and GET /api/proposals/:id
+// returns — index.js imports this so both stay in step).
+export const publicProposal = (r) => ({
+  id: r.id, author: r.author, before: r.before_text, after: r.after_text,
+  note: r.note || null, anchor: r.anchor_hash, status: r.status,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
 
 /**
  * Attach the live-sync endpoint to an HTTP(S) server.
@@ -43,6 +62,11 @@ const messageQueryAwareness = 3;
  *   saveState: (id: string, state: Uint8Array) => void,
  *   persistSql:(id: string, sql: string, by: string) => boolean, // merge into `diagrams` + version row; false when a delete marker swallowed it (A2)
  *   revive:    (id: string) => void,          // A2: clear the delete marker when a client connects on purpose
+ *   // H1: the proposal channel stores through these (statements prepared in index.js)
+ *   addProposal:       (p: { id: string, diagramId: string, author: string, before: string, after: string, note: string | null, anchor: string, status: string, t: number }) => void,
+ *   getProposal:       (id: string) => object | null,  // full row (before_text/after_text/anchor_hash/status/…)
+ *   listProposals:     (diagramId: string) => object[],// all rows, creation order
+ *   setProposalStatus: (id: string, status: string) => void,
  * }} store
  */
 export function attachSync(server, store) {
@@ -124,6 +148,71 @@ export function attachSync(server, store) {
     return s && s.user;
   });
 
+  // ---- H1: the proposal channel (JSON text frames on the same socket) ----
+  // y-websocket speaks binary, so text frames are free: a bot (any MCP-capable
+  // agent) sends {type:'propose',author,before,after,note}; every open tab on
+  // the diagram sees it live and nothing is applied until a human accepts —
+  // {type:'accept',id} re-checks the proposal's anchor against the live doc
+  // text (Copilot's "file changed since the edit" guard), {type:'undo',id}
+  // discards. A joiner is answered with the diagram's pending proposals, so a
+  // tab opened after a proposal still sees it.
+  const broadcast = (e, obj) => {
+    const msg = JSON.stringify(obj);
+    for (const c of e.conns) { try { c.send(msg); } catch { /* socket went away */ } }
+  };
+
+  const onPropose = (e, id, m) => {
+    const before = typeof m.before === 'string' ? m.before : '';
+    const after = typeof m.after === 'string' ? m.after : '';
+    if (!before || !after) return;                    // nothing to propose
+    const now = Date.now();
+    const p = {
+      id: newProposalId(),
+      diagramId: id,
+      author: String(m.author || 'Bot').slice(0, 40),
+      before, after,
+      note: m.note ? String(m.note).slice(0, 280) : null,
+      anchor: hashText(before),                       // the accept-time guard's fingerprint
+      status: 'pending',
+      t: now,
+    };
+    store.addProposal(p);
+    broadcast(e, { type: 'proposal', proposal: publicProposal(store.getProposal(p.id)) });
+  };
+
+  // The anchor guard: the proposal's before lines must still be present in the
+  // diagram's current text, verbatim. A match means the section is exactly what
+  // the bot saw when it proposed (the found region's fingerprint must also agree
+  // with the stored anchor — a consistency check on the row); a mismatch — the
+  // section was edited or removed in the meantime — marks the proposal stale.
+  const anchorMatches = (p, currentSql) => {
+    const idx = currentSql.indexOf(p.before_text);
+    if (idx < 0) return false;
+    return hashText(currentSql.slice(idx, idx + p.before_text.length)) === p.anchor_hash;
+  };
+
+  const onAccept = (e, id, m) => {
+    const p = store.getProposal(m.id);
+    if (!p || p.diagram_id !== id) return;
+    if (p.status !== 'pending') {                     // already decided — re-tell the asker
+      broadcast(e, { type: 'proposal-status', id: p.id, status: p.status });
+      return;
+    }
+    // the live room's doc is the freshest text; a room torn down since falls
+    // back to the write-behind mirror (the diagrams row)
+    const current = e.ydoc.getText('sql').toString() || (store.loadSql(id) || '');
+    const status = anchorMatches(p, current) ? 'accepted' : 'stale';
+    store.setProposalStatus(p.id, status);
+    broadcast(e, { type: 'proposal-status', id: p.id, status });
+  };
+
+  const onUndo = (e, id, m) => {
+    const p = store.getProposal(m.id);
+    if (!p || p.diagram_id !== id) return;
+    store.setProposalStatus(p.id, 'rejected');        // a human said no — discard + tell everyone
+    broadcast(e, { type: 'proposal-status', id: p.id, status: 'rejected' });
+  };
+
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
     const u = new URL(req.url || '/', 'http://localhost');
@@ -149,6 +238,12 @@ export function attachSync(server, store) {
     if (store.revive) store.revive(id);
     // a joiner should see who is already here — send the current peers' states
     sendAwareness(ws, e, peerClients(e));
+    // H1: a joiner subscribes to the diagram's proposals — the pending ones go
+    // out right away, so a tab opened after a bot proposed still sees them
+    {
+      const list = store.listProposals(id).filter((r) => r.status === 'pending').map(publicProposal);
+      if (list.length) ws.send(JSON.stringify({ type: 'proposals', list }));
+    }
 
     // Gap 1: pull the joiner's state. A client that hydrates (or seeds the
     // canvas) before the socket opens has its writes dropped by y-websocket
@@ -170,14 +265,15 @@ export function attachSync(server, store) {
 
     ws.on('message', (data, isBinary) => {
       if (!isBinary) {
-        // Accounts phase (kept, dormant): a JSON text frame could carry
-        // {type:'auth',by} to attribute a room to a named user. Nothing sends
-        // one today — y-websocket speaks binary, and the flush attributes
-        // saves via awareness `user.name` — so the branch waits for the
-        // accounts phase rather than being dead weight.
+        // H1: JSON text frames are the proposal channel — y-websocket speaks
+        // binary, so nothing else claims these. The accounts-phase {type:'auth'}
+        // branch stays as documented (dormant until the accounts phase).
         try {
           const m = JSON.parse(String(data));
           if (m && m.type === 'auth') e.by = String(m.by || '').slice(0, 40);
+          else if (m && m.type === 'propose') onPropose(e, id, m);
+          else if (m && m.type === 'accept') onAccept(e, id, m);
+          else if (m && m.type === 'undo') onUndo(e, id, m);
         } catch { /* ignore stray text frames */ }
         return;
       }
@@ -237,7 +333,10 @@ export function attachSync(server, store) {
       const people = [];
       for (const s of e.awareness.states.values())
         if (s && s.user && s.user.name)
-          people.push({ name: String(s.user.name).slice(0, 40), color: s.user.color || null });
+          // H1: isBot rides along so the tray (and the H2 MCP wiring) can sign
+          // a bot's presence with the robot glyph — awareness carries it, the
+          // server just relays
+          people.push({ name: String(s.user.name).slice(0, 40), color: s.user.color || null, isBot: !!s.user.isBot });
       if (people.length) out[id] = people;
     }
     return out;

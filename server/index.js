@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashText } from '../src/store.js';       // same FNV-1a the client uses
 import { EXAMPLE_SQL } from '../src/examples.js';
-import { attachSync } from './sync.js';           // phase 2: live Yjs sync + presence
+import { attachSync, publicProposal } from './sync.js';   // phase 2: live Yjs sync + presence; H1: proposal wire shape
 
 const root = path.dirname(fileURLToPath(import.meta.url));   // <repo>/server
 const dbFile = process.env.DB_FILE || path.join(root, '..', 'storage', 'diagrams.db');   // DB_FILE: point a second instance at a copy (tests)
@@ -53,6 +53,26 @@ db.exec(`
     diagram_id TEXT PRIMARY KEY,
     deleted_at INTEGER NOT NULL
   );
+  -- H1: line-replacement proposals from AI bots (MCP agents). A bot proposes
+  -- a replacement for a region of a diagram's SQL; every open tab sees it
+  -- live over the sync websocket (server/sync.js) and nothing is applied
+  -- until a human accepts — the anchor_hash guards the accept against a
+  -- section that changed in the meantime (Copilot's "file changed since the
+  -- edit"). Created on boot for fresh AND existing DBs (IF NOT EXISTS), the
+  -- same pattern as sync_states/deleted_docs above.
+  CREATE TABLE IF NOT EXISTS proposals (
+    id          TEXT PRIMARY KEY,
+    diagram_id  TEXT NOT NULL,
+    author      TEXT NOT NULL,            -- the bot's name (rides its awareness)
+    before_text TEXT NOT NULL,            -- the lines being replaced
+    after_text  TEXT NOT NULL,            -- the replacement
+    note        TEXT,                     -- optional one-sentence reasoning
+    anchor_hash TEXT NOT NULL,            -- FNV-1a of before_text (the accept-time guard)
+    status      TEXT NOT NULL DEFAULT 'pending',   -- pending | accepted | rejected | stale
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS proposals_by_diagram ON proposals(diagram_id, created_at);
 `);
 
 // Phase 3 migration: short URL codes (/d/<code>). SQLite has no ADD COLUMN
@@ -118,6 +138,17 @@ const upsertDoc = db.prepare(`
 `);
 const addVersion = db.prepare('INSERT INTO versions (diagram_id, t, label, auto, content, by) VALUES (?,?,?,?,?,?)');
 const listVersions = db.prepare('SELECT * FROM versions WHERE diagram_id = ? ORDER BY t DESC, id DESC');
+
+// ---- H1: bot proposals (the live channel lives in server/sync.js) ----
+// The channel stores through these; GET /api/proposals/:id reads them for the
+// audit trail / tests / the H2 MCP endpoint.
+const addProposalStmt = db.prepare(`
+  INSERT INTO proposals (id, diagram_id, author, before_text, after_text, note, anchor_hash, status, created_at, updated_at)
+  VALUES (?,?,?,?,?,?,?,?,?,?)
+`);
+const getProposalStmt = db.prepare('SELECT * FROM proposals WHERE id = ?');
+const listProposalsStmt = db.prepare('SELECT * FROM proposals WHERE diagram_id = ? ORDER BY created_at, id');
+const setProposalStatusStmt = db.prepare('UPDATE proposals SET status = ?, updated_at = ? WHERE id = ?');
 
 // ---- automatic version cadence + trim (A4) ----
 // Automatic version rows are snapshots, not keystrokes: at most one per
@@ -269,6 +300,7 @@ app.delete('/api/doc/:id', (req, res) => {
   db.prepare('DELETE FROM diagrams WHERE id = ?').run(req.params.id);
   db.prepare('DELETE FROM versions WHERE diagram_id = ?').run(req.params.id);
   db.prepare('DELETE FROM sync_states WHERE diagram_id = ?').run(req.params.id);
+  db.prepare('DELETE FROM proposals WHERE diagram_id = ?').run(req.params.id);   // H1: the audit trail goes with it
   markDeleted.run(req.params.id, Date.now());     // A2: don't let background writers resurrect it
   res.json({ ok: true });
 });
@@ -282,6 +314,16 @@ app.delete('/api/doc/:id', (req, res) => {
 // from the catch-all below and shows no avatars.
 let presenceOf = () => ({});
 app.get('/api/presence', (req, res) => res.json(presenceOf()));
+
+// H1: a diagram's proposals (by id OR short code) — the bot-edit audit trail.
+// The live channel is the sync websocket (server/sync.js); this is the
+// read-only view for tests, debugging and the H2 MCP endpoint. Proposals are
+// keyed by diagram id and exist before the row's first flush, so an unknown
+// param falls back to "that id has no proposals yet" rather than 404ing.
+app.get('/api/proposals/:id', (req, res) => {
+  const row = getDocOrCode.get(req.params.id, req.params.id);
+  res.json(listProposalsStmt.all(row ? row.id : req.params.id).map(publicProposal));
+});
 
 // Anything else under /api is a miss.
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
@@ -333,5 +375,11 @@ const syncSeam = attachSync(httpServer, {
   saveState: (id, state) => putState.run(id, state, Date.now()),
   persistSql,
   revive: (id) => revive.run(id),   // A2: a live connection revives a deleted id on purpose
+  // H1: the proposal channel (server/sync.js) stores through these — the
+  // statements above, shaped for the channel's wire objects.
+  addProposal: (p) => addProposalStmt.run(p.id, p.diagramId, p.author, p.before, p.after, p.note, p.anchor, p.status, p.t, p.t),
+  getProposal: (id) => getProposalStmt.get(id) || null,
+  listProposals: (id) => listProposalsStmt.all(id),
+  setProposalStatus: (id, status) => setProposalStatusStmt.run(status, Date.now(), id),
 });
 presenceOf = syncSeam.presence;     // D2: GET /api/presence reads the live rooms

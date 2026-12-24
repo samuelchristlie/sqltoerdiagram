@@ -64,8 +64,9 @@ localStorage exactly as before.
 | PUT    | `/api/doc/:id`      | body `{sql,format,dialect,layout,hash,tables,name?,by?}` → upsert; updates `updated_at`; pushes an automatic version row when the SQL hash changed (**throttled**, see below) |
 | POST   | `/api/version/:id`  | body `{label,sql,format,dialect,layout,tables?,by?}` → adds an explicit named version (does not touch the diagram). `by` (the editor's display name) is stored on the row for attribution |
 | GET    | `/api/versions/:id` | version list, newest first: `[{t,label,auto,by,tables,sql,format,dialect,layout}]` — `by` may be null; the client's dialog tags server rows "server · edited by <by>" |
-| DELETE | `/api/doc/:id`      | removes the diagram, its versions and its Yjs sync state, and marks the id in `deleted_docs` so background writers don't resurrect it |
-| GET    | `/api/presence`     | `{ <diagramId>: [{ name, color }, …] }` — who is in which diagram **right now**, derived from the live y-websocket rooms' awareness states (Pass D); ids with nobody in them are omitted |
+| DELETE | `/api/doc/:id`      | removes the diagram, its versions, its Yjs sync state **and its proposals** (H1), and marks the id in `deleted_docs` so background writers don't resurrect it |
+| GET    | `/api/presence`     | `{ <diagramId>: [{ name, color, isBot }, …] }` — who is in which diagram **right now**, derived from the live y-websocket rooms' awareness states (Pass D); ids with nobody in them are omitted. `isBot` (H1) signs a bot's presence |
+| GET    | `/api/proposals/:id` | a diagram's proposals (by id **or** code): `[{id,author,before,after,note,anchor,status,createdAt,updatedAt}]` — the read-only audit view (H1); an unknown id returns `[]` |
 
 `hash` is the client's FNV-1a of the SQL (the server recomputes it with the
 same function, imported from `src/store.js`); it drives change detection for
@@ -199,6 +200,48 @@ version rows. `content` is stored as JSON `{sql,format,dialect,layout,tables}`.
   awareness relay, persistence, reconnect re-hydration, `?doc=` variant, and
   the short-code checks — flush assigns one, `/api/state` advertises it,
   `GET /api/doc/<code>` resolves it, unknown codes 404).
+
+## Bot proposals (H1)
+
+AI bots (any MCP-capable agent) propose line replacements Copilot-style: the
+bot reads a diagram, proposes replacing a region of its SQL, **every open tab
+sees the proposal highlighted live**, and nothing is applied until a human
+confirms. The core lives here; the real MCP endpoint + bot sign wiring is H2.
+
+- **The channel**: JSON **text frames** multiplexed on the same websocket as
+  the y-websocket protocol (`ws://host/sync/<diagramId>`) — y-websocket speaks
+  binary, so text frames are free. Clients subscribe per diagram (the room IS
+  the diagram); a joiner is answered with the diagram's pending proposals
+  (`{type:'proposals',list}`), so a tab opened after a proposal still sees it.
+  In: `{type:'propose',author,before,after,note}` / `{type:'accept',id}` /
+  `{type:'undo',id}`. Out: `{type:'proposal',proposal}` / `{type:'proposal-status',id,status}`.
+  **Node clients must wrap `ws.onmessage`** — y-websocket decodes every frame
+  as binary and a text frame throws (it kills a Node client outright); the
+  browser client wraps the same way (see `src/live.js`).
+- **The store**: a `proposals` table (id, diagram_id, author, before_text,
+  after_text, note, anchor_hash, status, created_at, updated_at), created on
+  boot with `IF NOT EXISTS` — the same pattern as `sync_states`/`deleted_docs`
+  (the ALTER-style migration in this file is for adding *columns*; a new table
+  just joins the boot-time `CREATE TABLE IF NOT EXISTS` block). Status:
+  `pending | accepted | rejected | stale`. `DELETE /api/doc/:id` takes the
+  diagram's proposals with it; `GET /api/proposals/:id` (id or code) is the
+  read-only audit view.
+- **Anchor guard**: every proposal carries `anchor_hash` = FNV-1a of its
+  before lines. On accept the server re-checks it against the diagram's
+  current text — the live room's Yjs doc, falling back to the write-behind
+  mirror: the before lines must still be present verbatim, and the found
+  region's fingerprint must match the stored anchor. Match → `accepted` +
+  broadcast; mismatch (the section changed since the proposal — Copilot's
+  "file changed since the edit") → `stale` + broadcast, and the chip flips to
+  "section changed since proposal — re-apply or discard".
+- **Accept applies client-side**: the tab that clicked applies the replacement
+  into the shared Yjs doc through the same diff-and-transact path a version
+  restore uses (`applyText`, origin `'local'` — P5.2), so it propagates live,
+  survives reload and rides the write-behind. Undo marks the proposal
+  `rejected` (a human said no) and broadcasts the removal.
+- **Bot sign**: a bot's awareness `user` state carries `isBot: true`; the
+  presence tray renders its chip with a robot glyph (H1 stub — H2 lights the
+  full wiring), and `/api/presence` carries `isBot` through.
 
 ## Pass E — live canvas cursors + presence UI
 
